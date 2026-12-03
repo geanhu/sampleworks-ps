@@ -43,7 +43,7 @@ def bioemu2_edm_settings(model_wrapper: BioEmu2Wrapper, mode: SamplingMode = "eq
             sigma_data=schedule.sigma_data, s_max=schedule.sigma_max, s_min=schedule.sigma_min
         ),
         "gamma_0": 0.8,
-        "gamma_min": 1.0,
-        "noise_scale": 1.0,
-        "step_scale": 1.0 if mode == "equilibrium" else 1.5,
+        #"gamma_min": 1.0, # will default to 0.2 for comparison with other models
+        #"noise_scale": 1.0 if mode == "equilibrium" else 1.003,
+        #"step_scale": 1.0 if mode == "equilibrium" else 1.5,
     }
