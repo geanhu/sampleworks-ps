@@ -8,7 +8,7 @@ from atomworks.io.utils.io_utils import load_any
 from sampleworks.utils.atom_array_utils import detect_altlocs, load_structure_with_altlocs
 from sampleworks.utils.cif_utils import find_altloc_selections
 
-from tests.eval.script_loader import load_script
+from tests.script_loader import load_script
 from tests.utils.atom_array_builders import altlocs_to_ensemble_cif
 
 
@@ -34,7 +34,8 @@ def test_ensemble_window_matches_single_model(tmp_path: Path, resources_dir: Pat
     # one conformer pair: A-B and model_0-model_1.
     assert detect_altlocs(load_structure_with_altlocs(cif_path)).altloc_ids == ["A", "B"]
     assert load_any(ensemble_path).stack_depth() == 2
-    selection = ";".join(find_altloc_selections(cif_path))
+    spans, _ = find_altloc_selections(cif_path)
+    selection = ";".join(spans)
 
     def windows(path: Path) -> list[dict]:
         """Narrow every altloc selection of the single-model structure on ``path``.

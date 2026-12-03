@@ -7,7 +7,7 @@ they run against every loss function. What remains here is specific to
 real-space density forward model:
 
 1. Scattering-parameter setup / element normalization (forward model).
-2. ``precompute_unique_combinations`` / vmap support (``PrecomputableLossFunctionProtocol``).
+2. ``prepare()``, which makes the loss vmap-compatible.
 3. ``structure_to_loss_input`` (not implemented by SFC). (Batch=1 occupancy gradients are
    now loss-agnostic and live in ``test_loss_function_contract.py``.)
 4. The single-atom case (SFC fixes topology at ``prepare()``).
@@ -16,6 +16,7 @@ real-space density forward model:
 from functools import partial
 from typing import cast
 
+import biotite.structure as struc
 import einx
 import gemmi
 import numpy as np
@@ -25,11 +26,18 @@ from sampleworks.core.forward_models.xray.real_space_density_deps.qfit.sf import
     ATOM_STRUCTURE_FACTORS,
     ELEMENT_TO_ATOMIC_NUM,
 )
+from sampleworks.core.forward_models.xray.real_space_density_deps.qfit.volume import XMap
+from sampleworks.core.losses.options import RealSpaceDensityOptions
+from sampleworks.core.losses.protocol import LossInputs
 from sampleworks.core.losses.real_space_density import (
+    build_real_space_density_loss,
     extract_density_inputs_from_atomarray,
     RealSpaceLossFunction,
     setup_scattering_params,
 )
+from sampleworks.core.losses.registry import LossBuildContext
+
+from tests.losses.conftest import _build_loss_function_1vme
 
 
 class TestSetupScatteringParams:
@@ -146,25 +154,31 @@ class TestSetupScatteringParams:
         assert row[5, 0].item() == pytest.approx(0.2156)
         assert row[5, 1].item() == 0.0
 
-    def test_it1992_ignore_formal_charge(self, device):
-        """IT92 tabulates neutral atoms, so ionic rows take their element's factors
-        rather than scattering off nothing."""
+    @pytest.mark.parametrize("em_mode, scattering_table", [(False, "it1992"), (True, "c4322")])
+    def test_gemmi_tables_ignore_formal_charge(self, device, em_mode, scattering_table):
+        """gemmi's tables cover neutral atoms only, so ionic rows take their element's
+        factors rather than scattering off nothing."""
         from sampleworks.core.losses.real_space_density import ELEMENT_TO_SCATTERING_INDEX
 
-        params = setup_scattering_params(em_mode=False, device=device, scattering_table="it1992")
+        params = setup_scattering_params(
+            em_mode=em_mode, device=device, scattering_table=scattering_table
+        )
         for ion, neutral in (("Fe2+", "Fe"), ("O1-", "O")):
             torch.testing.assert_close(
                 params[ELEMENT_TO_SCATTERING_INDEX[ion]],
                 params[ELEMENT_TO_SCATTERING_INDEX[neutral]],
             )
 
-    def test_it1992_zero_fill_only_what_it92_lacks(self, device):
+    @pytest.mark.parametrize("em_mode, scattering_table", [(False, "it1992"), (True, "c4322")])
+    def test_gemmi_tables_zero_fill_only_unknown_symbols(self, device, em_mode, scattering_table):
         """Every real element gets a row. The ``'?'`` placeholder and qFit's
-        valence-state pseudo-element have no IT92 entry and stay zero rather than
-        borrowing a neighbour's factors."""
+        valence-state pseudo-element have no gemmi entry and stay zero rather than
+        borrowing a neighbor's factors."""
         from sampleworks.core.losses.real_space_density import ELEMENT_TO_SCATTERING_INDEX
 
-        params = setup_scattering_params(em_mode=False, device=device, scattering_table="it1992")
+        params = setup_scattering_params(
+            em_mode=em_mode, device=device, scattering_table=scattering_table
+        )
         zero_rows = {
             element
             for element, idx in ELEMENT_TO_SCATTERING_INDEX.items()
@@ -185,19 +199,51 @@ class TestSetupScatteringParams:
         assert not torch.equal(em_default, xray_default)
 
     def test_tables_must_match_the_mode(self, device):
-        """An X-ray table with em_mode, or the electron table without, is rejected."""
-        with pytest.raises(ValueError, match="X-ray table"):
-            setup_scattering_params(em_mode=True, device=device, scattering_table="wk1995")
-        with pytest.raises(ValueError, match="needs em_mode"):
-            setup_scattering_params(em_mode=False, device=device, scattering_table="electron")
+        """An X-ray table with em_mode, or an electron table without, is rejected."""
+        for xray_table in ("wk1995", "it1992"):
+            with pytest.raises(ValueError, match="X-ray table"):
+                setup_scattering_params(em_mode=True, device=device, scattering_table=xray_table)
+        for electron_table in ("electron", "c4322"):
+            with pytest.raises(ValueError, match="needs em_mode"):
+                setup_scattering_params(
+                    em_mode=False, device=device, scattering_table=electron_table
+                )
         with pytest.raises(ValueError, match="Unknown scattering_table"):
             setup_scattering_params(em_mode=False, device=device, scattering_table="n_gaussian")
 
-    def test_it1992_reject_em_mode_until_c4322_is_wired(self, device):
-        """gemmi carries an electron table too (C4322), but it is not wired up, so
-        the combination fails loudly rather than silently using the X-ray one."""
-        with pytest.raises(ValueError, match="C4322"):
-            setup_scattering_params(em_mode=True, device=device, scattering_table="it1992")
+    def test_c4322_match_the_published_carbon_values(self, device):
+        """International Tables Vol. C, Table 4.3.2.2, carbon: five a, b pairs."""
+        from sampleworks.core.losses.real_space_density import ELEMENT_TO_SCATTERING_INDEX
+
+        params = setup_scattering_params(em_mode=True, device=device, scattering_table="c4322")
+        row = params[ELEMENT_TO_SCATTERING_INDEX["C"]].cpu()
+
+        torch.testing.assert_close(row[:, 0], torch.tensor([0.0893, 0.2563, 0.757, 1.0487, 0.3575]))
+        torch.testing.assert_close(
+            row[:, 1], torch.tensor([0.2465, 1.71, 6.4094, 18.6113, 50.2523])
+        )
+
+    def test_c4322_agree_with_the_peng_table_over_the_refinement_range(self, device):
+        """Both tables fit Peng et al. (1996) electron factors, so f(s) for the
+        common biomolecular elements agrees within 1% out to 1 Å resolution."""
+        from sampleworks.core.losses.real_space_density import ELEMENT_TO_SCATTERING_INDEX
+
+        c4322 = setup_scattering_params(em_mode=True, device=device, scattering_table="c4322")
+        peng = setup_scattering_params(em_mode=True, device=device, scattering_table="electron")
+        s = torch.linspace(0.0, 0.5, 51, device=device)
+
+        def form_factor(row):
+            return (row[:, 0:1] * torch.exp(-row[:, 1:2] * s**2)).sum(0)
+
+        for element in ["H", "C", "N", "O", "P", "S", "Fe", "Zn", "Se"]:
+            idx = ELEMENT_TO_SCATTERING_INDEX[element]
+            torch.testing.assert_close(
+                form_factor(c4322[idx]),
+                form_factor(peng[idx]),
+                rtol=0.01,
+                atol=0,
+                msg=lambda m: f"Mismatch for '{element}': {m}",
+            )
 
 
 class TestStructureToLossInput:
@@ -254,12 +300,28 @@ class TestStructureToLossInput:
         torch.testing.assert_close(inputs["b_factors"], torch.full((2, 1), 20.0, device=device))
 
 
+class TestPrepare:
+    def test_rejects_inputs_of_another_shape(self, density_map_1vme, test_coordinates_1vme, device):
+        """A loss prepared for one ensemble size refuses another instead of misindexing."""
+        _, atom_array = test_coordinates_1vme
+        loss_function_1vme = _build_loss_function_1vme(density_map_1vme, device)
+        loss_function_1vme.prepare(
+            LossInputs.from_atom_array(atom_array, ensemble_size=1, device=device), device=device
+        )
+        other = LossInputs.from_atom_array(atom_array, ensemble_size=2, device=device)
+
+        with pytest.raises(ValueError, match=r"prepare\(\) was given loss inputs of shape"):
+            loss_function_1vme(
+                other.input_coords, other.elements, other.b_factors, other.occupancies
+            )
+
+
 @pytest.mark.gpu
 @pytest.mark.slow
 class TestVmapCompatibility:
     """Test vmap functionality for use in FK steering and particle methods."""
 
-    def test_vmap_over_particle_dimension(self, loss_function_1vme, test_coordinates_1vme, device):
+    def test_vmap_over_particle_dimension(self, density_map_1vme, test_coordinates_1vme, device):
         """Test vmap over particle dimension as used in FK steering."""
         coords, atom_array = test_coordinates_1vme
 
@@ -284,14 +346,15 @@ class TestVmapCompatibility:
             "n -> p e n", occupancies, p=num_particles, e=ensemble_size
         )
 
-        unique_combinations, inverse_indices = loss_function_1vme.precompute_unique_combinations(
-            elements_batch[0], b_factors_batch[0]
-        )
-
-        rf_partial = partial(
-            loss_function_1vme,
-            unique_combinations=unique_combinations,
-            inverse_indices=inverse_indices,
+        loss_function_1vme = _build_loss_function_1vme(density_map_1vme, device)
+        loss_function_1vme.prepare(
+            LossInputs(
+                elements=elements_batch[0],
+                b_factors=b_factors_batch[0],
+                occupancies=occupancies_batch[0],
+                input_coords=coords_batch[0],
+            ),
+            device=device,
         )
 
         result = cast(
@@ -302,17 +365,17 @@ class TestVmapCompatibility:
                 elements_batch,
                 b_factors_batch,
                 occupancies_batch,
-                op=rf_partial,
+                op=loss_function_1vme,
             ),
         )
 
         assert result.shape == torch.Size([num_particles])
         assert torch.all(torch.isfinite(result))
 
-    def test_vmap_with_precomputed_combinations(
-        self, loss_function_1vme, test_coordinates_1vme, device
+    def test_prepared_loss_matches_unprepared_loss(
+        self, density_map_1vme, test_coordinates_1vme, device
     ):
-        """Test vmap with pre-computed unique combinations."""
+        """Finding the unique pairs once in prepare() does not change the score."""
         coords, atom_array = test_coordinates_1vme
 
         elements = torch.tensor(
@@ -326,29 +389,25 @@ class TestVmapCompatibility:
         b_factors = torch.from_numpy(atom_array.b_factor).to(device=device, dtype=torch.float32)
         occupancies = torch.from_numpy(atom_array.occupancy).to(device=device, dtype=torch.float32)
 
-        unique_combinations, inverse_indices = loss_function_1vme.precompute_unique_combinations(
-            elements, b_factors
-        )
-
-        loss_with_precompute = loss_function_1vme(
-            coordinates=coords.unsqueeze(0),
+        inputs = LossInputs(
             elements=elements.unsqueeze(0),
             b_factors=b_factors.unsqueeze(0),
             occupancies=occupancies.unsqueeze(0),
-            unique_combinations=unique_combinations,
-            inverse_indices=inverse_indices,
+            input_coords=coords.unsqueeze(0),
+        )
+        loss_unprepared = _build_loss_function_1vme(density_map_1vme, device)
+        loss_prepared = _build_loss_function_1vme(density_map_1vme, device)
+        loss_prepared.prepare(inputs, device=device)
+        per_atom = dict(
+            coordinates=inputs.input_coords,
+            elements=inputs.elements,
+            b_factors=inputs.b_factors,
+            occupancies=inputs.occupancies,
         )
 
-        loss_without_precompute = loss_function_1vme(
-            coordinates=coords.unsqueeze(0),
-            elements=elements.unsqueeze(0),
-            b_factors=b_factors.unsqueeze(0),
-            occupancies=occupancies.unsqueeze(0),
-        )
+        torch.testing.assert_close(loss_prepared(**per_atom), loss_unprepared(**per_atom))
 
-        torch.testing.assert_close(loss_with_precompute, loss_without_precompute)
-
-    def test_vmap_output_shape(self, loss_function_1vme, test_coordinates_1vme, device):
+    def test_vmap_output_shape(self, density_map_1vme, test_coordinates_1vme, device):
         """Test vmap returns correct shape (num_particles,)."""
         coords, atom_array = test_coordinates_1vme
 
@@ -369,17 +428,15 @@ class TestVmapCompatibility:
             b_factors_batch = einx.rearrange("n -> p e n", b_factors, p=num_particles, e=1)
             occupancies_batch = einx.rearrange("n -> p e n", occupancies, p=num_particles, e=1)
 
-            unique_combinations, inverse_indices = (
-                loss_function_1vme.precompute_unique_combinations(
-                    elements_batch[0, 0],
-                    b_factors_batch[0, 0],
-                )
-            )
-
-            rf_partial = partial(
-                loss_function_1vme,
-                unique_combinations=unique_combinations,
-                inverse_indices=inverse_indices,
+            loss_function_1vme = _build_loss_function_1vme(density_map_1vme, device)
+            loss_function_1vme.prepare(
+                LossInputs(
+                    elements=elements_batch[0],
+                    b_factors=b_factors_batch[0],
+                    occupancies=occupancies_batch[0],
+                    input_coords=coords_batch[0],
+                ),
+                device=device,
             )
 
             result = einx.vmap(
@@ -388,12 +445,12 @@ class TestVmapCompatibility:
                 elements_batch,
                 b_factors_batch,
                 occupancies_batch,
-                op=rf_partial,
+                op=loss_function_1vme,
             )
 
             assert result.shape == torch.Size([num_particles])
 
-    def test_vmap_consistency(self, loss_function_1vme, test_coordinates_1vme, device):
+    def test_vmap_consistency(self, density_map_1vme, test_coordinates_1vme, device):
         """Test vmap results match sequential calls."""
         coords, atom_array = test_coordinates_1vme
 
@@ -414,15 +471,15 @@ class TestVmapCompatibility:
         b_factors_batch = einx.rearrange("n -> p e n", b_factors, p=num_particles, e=1)
         occupancies_batch = einx.rearrange("n -> p e n", occupancies, p=num_particles, e=1)
 
-        unique_combinations, inverse_indices = loss_function_1vme.precompute_unique_combinations(
-            elements_batch[0, 0],
-            b_factors_batch[0, 0],
-        )
-
-        rf_partial = partial(
-            loss_function_1vme,
-            unique_combinations=unique_combinations,
-            inverse_indices=inverse_indices,
+        loss_function_1vme = _build_loss_function_1vme(density_map_1vme, device)
+        loss_function_1vme.prepare(
+            LossInputs(
+                elements=elements_batch[0],
+                b_factors=b_factors_batch[0],
+                occupancies=occupancies_batch[0],
+                input_coords=coords_batch[0],
+            ),
+            device=device,
         )
 
         result_vmap = einx.vmap(
@@ -431,12 +488,12 @@ class TestVmapCompatibility:
             elements_batch,
             b_factors_batch,
             occupancies_batch,
-            op=rf_partial,
+            op=loss_function_1vme,
         )
 
         result_sequential = []
         for i in range(num_particles):
-            loss = rf_partial(
+            loss = loss_function_1vme(
                 coordinates=coords_batch[i],
                 elements=elements_batch[i],
                 b_factors=b_factors_batch[i],
@@ -497,3 +554,140 @@ class TestEdgeCases:
         loss = loss_function_1vme(**inputs)
         assert torch.isfinite(loss)
         assert loss.item() >= 0.0
+
+
+class TestBuildRealSpaceDensityLoss:
+    def test_builds_and_scores_on_cpu(self, structure_1vme_density, density_path_1vme):
+        """A CPU run must take the pure-torch transformer path, both when the builder scales
+        the map and when the loss is evaluated afterwards."""
+        loss = build_real_space_density_loss(
+            RealSpaceDensityOptions(density=str(density_path_1vme), resolution=1.8),
+            LossBuildContext(structure=structure_1vme_density, device=torch.device("cpu")),
+        )
+
+        assert torch.isfinite(loss(**loss.structure_to_loss_input(structure_1vme_density)))
+
+    def test_vmap_over_particles_on_cpu(self, structure_1vme_density, density_path_1vme):
+        """Particle methods score the loss under torch.vmap, which the CPU path must support,
+        giving the same losses as scoring each particle on its own."""
+        loss = build_real_space_density_loss(
+            RealSpaceDensityOptions(density=str(density_path_1vme), resolution=1.8),
+            LossBuildContext(structure=structure_1vme_density, device=torch.device("cpu")),
+        )
+        inputs = loss.structure_to_loss_input(structure_1vme_density)
+        loss.prepare(
+            LossInputs(
+                elements=inputs["elements"],
+                b_factors=inputs["b_factors"],
+                occupancies=inputs["occupancies"],
+                input_coords=inputs["coordinates"],
+            ),
+            device=torch.device("cpu"),
+        )
+        score = partial(
+            loss,
+            elements=inputs["elements"],
+            b_factors=inputs["b_factors"],
+            occupancies=inputs["occupancies"],
+        )
+        particles = torch.stack([inputs["coordinates"], inputs["coordinates"] + 0.3])
+
+        torch.testing.assert_close(
+            torch.vmap(score)(particles), torch.stack([score(p) for p in particles])
+        )
+
+    def test_cropped_map_gives_the_full_map_target(
+        self, structure_1vme_density, density_path_1vme, resources_dir, tmp_path, device
+    ):
+        """A map boxed around the model has a grid offset and does not span the unit cell,
+        so symmetry copies only land correctly once the builder expands it back."""
+        context = LossBuildContext(structure=structure_1vme_density, device=device)
+        full = build_real_space_density_loss(
+            RealSpaceDensityOptions(density=str(density_path_1vme), resolution=1.8), context
+        )
+        inputs = full.structure_to_loss_input(structure_1vme_density)
+        coordinates = inputs["coordinates"].reshape(-1, 3)
+        # Boxed by gemmi rather than qfit, so the header (grid start, axis order) and a box
+        # wider than the cell along a come from an independent writer.
+        cropped_path = tmp_path / "cropped.ccp4"
+        boxed = gemmi.read_ccp4_map(str(density_path_1vme), setup=True)
+        cif_path = resources_dir / "1vme" / "1vme_final_carved_edited_0.5occA_0.5occB.cif"
+        boxed.set_extent(gemmi.read_structure(str(cif_path)).calculate_fractional_box(margin=5.0))
+        boxed.write_ccp4_map(str(cropped_path))
+        boxed_xmap = XMap.fromfile(str(cropped_path), resolution=1.8)
+        assert not boxed_xmap.is_canonical_unit_cell()
+        cropped = build_real_space_density_loss(
+            RealSpaceDensityOptions(density=str(cropped_path), resolution=1.8), context
+        )
+
+        with torch.no_grad():
+            torch.testing.assert_close(cropped.transformer(**inputs), full.transformer(**inputs))
+            mask = full.transformer.create_mask(coordinates, radius=2.0)
+        full_target = full.transformer.xmap.array[mask]
+        # The expanded map rebuilds the 2_1 mate from the crop, and the deposited map obeys
+        # that screw axis only to ~0.4% of its peak.
+        torch.testing.assert_close(
+            cropped.transformer.xmap.array[mask],
+            full_target,
+            rtol=0,
+            atol=0.01 * full_target.abs().max().item(),
+        )
+
+    def test_target_does_not_depend_on_model_order(
+        self, structure_1vme_density, density_path_1vme, device
+    ):
+        """The scaled target must cover every model of a multi-model input, so listing the
+        same conformers in another order gives the same target."""
+        model = structure_1vme_density["asym_unit"][0]
+        shifted = model.copy()
+        shifted.coord += np.array([1.5, 0.0, 0.0], dtype=shifted.coord.dtype)
+        options = RealSpaceDensityOptions(density=str(density_path_1vme), resolution=1.8)
+
+        targets = []
+        for conformers in ([model, shifted], [shifted, model]):
+            context = LossBuildContext(
+                structure={"asym_unit": struc.stack(conformers)}, device=device
+            )
+            targets.append(build_real_space_density_loss(options, context).transformer.xmap.array)
+
+        torch.testing.assert_close(targets[0], targets[1])
+
+    def test_mask_covers_the_computed_density(
+        self, structure_1vme_density, density_path_1vme, device
+    ):
+        """Every voxel the forward model puts density on lies within rmax of a symmetry copy
+        of an atom, so a mask of that radius must cover all of it. A mask in another frame,
+        axis order, or symmetry convention leaves density outside."""
+        loss = build_real_space_density_loss(
+            RealSpaceDensityOptions(density=str(density_path_1vme), resolution=1.8),
+            LossBuildContext(structure=structure_1vme_density, device=device),
+        )
+        inputs = loss.structure_to_loss_input(structure_1vme_density)
+        with torch.no_grad():
+            density = loss.transformer(**inputs).sum(0)
+            # A small margin keeps voxels at exactly rmax from failing on float rounding.
+            radius = loss.transformer.density_params.rmax + 0.1
+            mask = loss.transformer.create_mask(inputs["coordinates"].reshape(-1, 3), radius)
+
+        outside = density[~mask].abs().sum() / density.abs().sum()
+        assert outside == 0, f"{outside:.2%} of the computed density lies outside the mask"
+
+    @pytest.mark.gpu
+    def test_torch_and_cuda_density_agree(self, structure_1vme_density, density_path_1vme):
+        """The pure-torch path is the CPU fallback for the CUDA kernel, so both must compute
+        the same density."""
+        if not torch.cuda.is_available():
+            pytest.skip("needs CUDA")
+        loss = build_real_space_density_loss(
+            RealSpaceDensityOptions(density=str(density_path_1vme), resolution=1.8),
+            LossBuildContext(structure=structure_1vme_density, device=torch.device("cuda")),
+        )
+        inputs = loss.structure_to_loss_input(structure_1vme_density)
+        with torch.no_grad():
+            cuda_density = loss.transformer(**inputs)
+            loss.transformer.use_cuda_kernels = False
+            torch_density = loss.transformer(**inputs)
+
+        # The kernel reads the radial profile at the nearest 0.01 A step; the torch path
+        # interpolates linearly between steps.
+        torch.testing.assert_close(torch_density, cuda_density, rtol=1e-2, atol=1e-3)

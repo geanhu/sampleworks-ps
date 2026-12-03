@@ -10,6 +10,14 @@ Respond in a measured, clear tone. Consider alternatives carefully. Include conf
 
 Code reuse is paramount. Whenever possible, locate high-quality implementations in this codebase or high-quality open-source implementations for algorithms and use those instead of implementing something yourself. Chances are someone has already solved the problem, no need to reinvent the wheel. In particular, check whether something from atomworks, biotite, or gemmi could be used in place of a custom function.
 
+- Keep functions short and single-purpose: a function that needs section comments is typically several functions.
+- Name by role, in full. Model output is `predicted_*` and the input structure is `input_*`; avoid locals like `model`, `names`, `differ`.
+- Define domain jargon on first use (e.g. "microheterogeneity (two residue names at one position)").
+- Comment any sentinel values (`-1`, past-the-end indices) where they are produced.
+- A helper either always copies or always mutates; it never returns its input on some paths and a copy on others.
+- Don't encode structured data in strings; use tuples or structured arrays. Prefer to return a `NamedTuple` or dataclass rather than a tuple of more than three values.
+- Comments, when used, should explain *why* in one line and should be understandable without the context of the PR or conversation: no worked examples in prose, no bug narratives, no file-layout listings, no terms invented in the PR.
+
 ## Project Overview
 
 **sampleworks** is a Python framework for guiding generative biomolecular structure models with experimental data. It bridges the gap between structure prediction (single-state ML models) and experimental reality (thermodynamic ensembles).
@@ -28,7 +36,7 @@ Because we're dealing with ensemble models here, we need to make sure we properl
 
 ### 1. Protocols Over Inheritance
 
-Component interfaces are `typing.Protocol`s rather than base classes. Model wrappers (Boltz, Protenix, RF3, Protpardelle) are plain classes that inherit from nothing in sampleworks; they satisfy the protocols structurally. This keeps the wrapper classes free of a shared base-class hierarchy, so the code that wraps an external model's source (which we avoid modifying) does not need to subclass anything. Wrappers still import small sampleworks helpers and types, such as `GenerativeModelInput` from `models/protocol.py`.
+Component interfaces are `typing.Protocol`s rather than base classes. Model wrappers (Boltz, Protenix, RF3, Protpardelle, BioEmu2) are plain classes that inherit from nothing in sampleworks; they satisfy the protocols structurally. This keeps the wrapper classes free of a shared base-class hierarchy, so the code that wraps an external model's source (which we avoid modifying) does not need to subclass anything. Wrappers still import small sampleworks helpers and types, such as `GenerativeModelInput` from `models/protocol.py`.
 
 ### 2. Decouple Guidance from Generation
 
@@ -77,7 +85,7 @@ for each step in sampler.compute_schedule():
 
 **Scaler** (`core/scalers/protocol.py`): `StepScalerProtocol.scale()` returns a guidance direction + loss. `TrajectoryScalerProtocol.sample()` orchestrates full trajectory generation with population-level control.
 
-**LossFunction** (`core/losses/protocol.py`): `LossFunctionProtocol` defines a callable computing scalar loss from coordinates. `PrecomputableLossFunctionProtocol` extends it with `precompute_unique_combinations()` for vmap compatibility. `LossInputs` dataclass bundles pre-extracted inputs (elements, b_factors, occupancies, coords).
+**LossFunction** (`core/losses/protocol.py`): `LossFunctionProtocol` defines a callable computing scalar loss from coordinates. `PreparableLossFunctionProtocol` extends it with `prepare()`, which binds a loss to the `LossInputs` it will be fed once sampling has built them. `LossInputs` dataclass bundles pre-extracted inputs (elements, b_factors, occupancies, coords).
 
 ### Reference Implementations
 
@@ -105,7 +113,7 @@ pixi run -e boltz sampleworks-guidance \
     --density tests/resources/1vme/1vme_final_carved_edited_0.5occA_0.5occB_1.80A.ccp4 \
     --resolution 1.8 \
     --ensemble-size 4 \
-    --guidance-start 130 \
+    --guidance-start 0.65 \
     --augmentation --align-to-input
 ```
 
@@ -138,6 +146,11 @@ structure_factor:
 
 Weights default to `1/N`, so combining losses does not change what the guidance step size
 means. Omit them all or give them all; a partly-weighted configuration is an error.
+An entry can also carry `weight_schedule: {start, end}` to phase its weight in over the guided
+steps (fractions, 0 at the first guided step and 1 at the last): off before `start`, linear up
+to full at `end`. Trajectory scalers apply it through `ScheduledLossFunctionProtocol.at_progress`;
+a physical-plausibility prior scheduled late repairs geometry without fighting the data term
+early on.
 
 **Adding a loss type** is three things and no argparse edits: implement the loss in
 `core/losses/`, declare its options as a frozen dataclass in `core/losses/options.py`, and
@@ -152,7 +165,7 @@ The `run_guidance()` function in `utils/guidance_script_utils.py` is the central
 
 ## Development Environment
 
-Dependencies are managed with [Pixi](https://pixi.sh). The model wrappers (Boltz, Protenix, RF3, Protpardelle) have mutually incompatible dependencies, so each model has its own `<model>` and `<model>-dev` environment; test in the matching `-dev` one. Other environments: `analysis[-dev]`, `boltz-analysis`.
+Dependencies are managed with [Pixi](https://pixi.sh). The model wrappers (Boltz, Protenix, RF3, Protpardelle, BioEmu2) have mutually incompatible dependencies, so each model has its own `<model>` and `<model>-dev` environment; test in the matching `-dev` one. Other environments: `analysis[-dev]`, `boltz-analysis`.
 
 | Command                           | Runs                                                |
 | --------------------------------- | --------------------------------------------------- |
@@ -229,6 +242,33 @@ def test_boltz_full_inference(boltz_wrapper, features): ...
 ## Adding New Components
 
 Satisfy the matching protocol (see Key Protocols) in `models/`, `core/losses/`, `core/scalers/`, or `core/samplers/`; differentiable physics goes in `core/forward_models/`. Start from the reference implementations above. New loss types also need registering; see "Adding a loss type".
+
+### Per-structure model configuration
+
+`featurize(structure)` takes only the structure dict in every protocol, so settings that vary per input (recycling steps, MSA paths, scratch directories) travel _with the structure_ rather than as extra `featurize` arguments. Each wrapper module follows the same three-part pattern:
+
+1. A `<Model>Config` dataclass whose fields all have defaults (`BoltzConfig`, `ProtenixConfig`, `RF3Config`, `ProtpardelleConfig`).
+2. An annotation function that stores it under a private key and returns a new dict, leaving its argument untouched: `annotate_structure_for_<model>(structure, **settings)` → `{**structure, "_<model>_config": config}`. (Boltz's is named `process_structure_for_boltz`; Boltz1 and Boltz2 share `"_boltz_config"`.)
+3. `featurize()` reads it back, falling back to the defaults and accepting a plain dict so the configuration can come from deserialized input:
+
+```python
+config = structure.get("_rf3_config", RF3Config())
+if isinstance(config, dict):
+    config = RF3Config(**config)
+```
+
+So an unannotated structure featurizes with the defaults, and a caller overrides them by annotating first:
+
+```python
+structure = annotate_structure_for_rf3(structure, recycling_steps=4, msa_path="msas.json")
+features = rf3_wrapper.featurize(structure)
+```
+
+`run_guidance()` is where CLI arguments become annotations. When a new setting is needed:
+
+- If it can differ between structures, add a defaulted field to the model's config dataclass and a matching keyword to its annotation function, then read it from `config` in `featurize()`. Don't add `featurize` parameters or read ad-hoc keys off the structure dict.
+- If it is fixed for the lifetime of the wrapper (checkpoint, device, `MSAManager`), it belongs in the wrapper's `__init__` instead.
+- A new model wrapper gets its own config dataclass, `annotate_structure_for_<model>` function and `"_<model>_config"` key, even if the config starts empty (see `ProtpardelleConfig`).
 
 ## Common Pitfalls
 

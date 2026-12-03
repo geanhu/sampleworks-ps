@@ -147,9 +147,24 @@ def detect_gpus() -> list[str]:
     """Return CUDA GPU identifiers visible to this grid-search process.
 
     ``CUDA_VISIBLE_DEVICES`` wins when set because CUDA remaps those entries to
-    local process ordinals. Explicit CUDA "no device" sentinel values return an
-    empty list. Otherwise, ``nvidia-smi`` is used as a best-effort discovery
-    mechanism and ``["0"]`` is returned as a CPU/test fallback.
+    local process ordinals. Its numeric entries are checked against the indices
+    ``nvidia-smi`` reports, which ignore ``CUDA_VISIBLE_DEVICES`` and so share its
+    numbering; PyTorch would report the remapped ordinals ``0..n-1`` instead.
+    Explicit CUDA "no device" sentinel values return an empty list. Otherwise,
+    PyTorch or ``nvidia-smi`` is used as a best-effort discovery mechanism and
+    ``["0"]`` is returned as a CPU/test fallback.
+
+    Returns
+    -------
+    list of str
+        GPU entries for the workers; worker ``i`` runs on local CUDA ordinal
+        ``i % len(gpus)``.
+
+    Raises
+    ------
+    ValueError
+        If ``CUDA_VISIBLE_DEVICES`` names GPU indices that ``nvidia-smi`` does
+        not list in this container.
     """
     cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     cuda_visible_key = cuda_visible.lower()
@@ -159,7 +174,7 @@ def detect_gpus() -> list[str]:
         return _discover_gpu_indices() or ["0"]
     if cuda_visible and cuda_visible_key != "all":
         gpus = [g.strip() for g in cuda_visible.split(",") if g.strip()]
-        visible = _discover_gpu_indices()
+        visible = _gpu_indices_from_nvidia_smi()
         if visible and all(g.isdigit() for g in gpus + visible):
             sorted(set(gpus).difference(visible), key=int)
             """
@@ -185,6 +200,7 @@ MODEL_PIXI_ENVS: dict[StructurePredictor, str] = {
     StructurePredictor.PROTENIX: "protenix",
     StructurePredictor.RF3: "rf3",
     StructurePredictor.PROTPARDELLE: "protpardelle",
+    StructurePredictor.BIOEMU2: "bioemu2",
 }
 
 
@@ -226,7 +242,7 @@ def build_args_for_process_pool(
         guidance_type=job.scaler,
         log_path=job.log_path,
         output_dir=job.output_dir,
-        partial_diffusion_step=args.partial_diffusion_step,
+        partial_diffusion_start=args.partial_diffusion_start,
         guidance_start=args.guidance_start,
         device=f"cuda:{device_num}" if device_num is not None else "",
         gradient_normalization=args.gradient_normalization,
@@ -839,7 +855,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--model",
         default="boltz2",
-        choices=["boltz1", "boltz2", "protenix", "rf3", "protpardelle"],
+        choices=["boltz1", "boltz2", "protenix", "rf3", "protpardelle", "bioemu2"],
         help="The protein structure predictor model to use",
     )
     parser.add_argument(
@@ -881,13 +897,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Space-separated gradient weights/step sizes",
     )
     parser.add_argument(
-        "--partial-diffusion-step", type=int, default=0, help="Partial diffusion step"
+        "--partial-diffusion-start",
+        type=float,
+        default=0.0,
+        help="Reverse-time fraction in [0, 1) to start partial diffusion from "
+        "(0 = full diffusion). A fraction, not a step count, so it is portable across models.",
     )
     parser.add_argument(
         "--guidance-start",
-        type=int,
-        default=-1,
-        help="Guidance start step for model inference, defaults to -1, meaning start immediately",
+        type=float,
+        default=0.0,
+        help="Reverse-time fraction in [0, 1] after which to start applying guidance, "
+        "defaults to 0.0, meaning start immediately",
     )
 
     parser.add_argument(
@@ -935,6 +956,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--track-chiral-features",
         action="store_true",
         help="Log RF3 chiral gradient magnitudes at each denoising step",
+    )
+
+    # BioEmu2-specific arguments. MSAs come from ColabFold (cached per sequence), since one
+    # --msa-path cannot serve every protein in the grid.
+    parser.add_argument(
+        "--bioemu2-mode",
+        default="equilibrium",
+        choices=["equilibrium", "structure"],
+        help="BioEmu2 sampling mode: equilibrium ensemble or single folded structure",
+    )
+    parser.add_argument(
+        "--bioemu2-no-msa-server",
+        action="store_true",
+        help="Use single-sequence MSAs instead of querying ColabFold",
     )
 
     # Loss arguments. Option flags apply to every protein and win over the CSV's columns.
@@ -1017,6 +1052,9 @@ def log_args(args: argparse.Namespace, gpus: list[str]):
     if args.model == "rf3":
         log.info(f"Disable chiral features: {args.disable_chiral_features}")
         log.info(f"Track chiral features: {args.track_chiral_features}")
+    if args.model == "bioemu2":
+        log.info(f"BioEmu2 mode: {args.bioemu2_mode}")
+        log.info(f"BioEmu2 MSA server: {not args.bioemu2_no_msa_server}")
     log.info(f"Losses: {args.losses.to_mapping()}")
     log.info(f"Scalers: {args.scalers}")
     log.info(f"Ensemble sizes: {args.ensemble_sizes}")

@@ -1,11 +1,21 @@
 """Tests for loss configuration parsing (issue #358)."""
 
+import dataclasses
 import json
 import pickle
 
 import pytest
 from sampleworks.core.losses.config import LossConfig, LossEntry
+from sampleworks.core.losses.registry import get_loss_spec
+from sampleworks.core.losses.weight_schedule import WeightSchedule
 from sampleworks.utils.guidance_constants import Losses
+
+
+LOSSES_WITH_RESOLUTION = [
+    loss
+    for loss in Losses
+    if "resolution" in {f.name for f in dataclasses.fields(get_loss_spec(loss).options_cls)}
+]
 
 
 ISSUE_358_YAML = """
@@ -91,6 +101,18 @@ class TestParsing:
 
         assert LossConfig.from_mapping(mapping).to_mapping() == mapping
 
+    def test_weight_schedule_is_parsed_and_round_trips(self):
+        mapping = {
+            "real_space_density": {"weight": 0.5},
+            "structure_factor": {"weight": 0.5, "weight_schedule": {"start": 0.6, "end": 1.0}},
+        }
+
+        config = LossConfig.from_mapping(mapping)
+
+        assert config.entries[0].weight_schedule is None
+        assert config.entries[1].weight_schedule == WeightSchedule(start=0.6, end=1.0)
+        assert config.to_mapping() == mapping
+
     def test_mapping_survives_json_and_pickle(self):
         """Run configurations are JSON-serialized into metadata and pickled into job queues."""
         mapping = LossConfig.single(Losses.STRUCTURE_FACTOR, mtzfile="/data/x.mtz").to_mapping()
@@ -121,13 +143,39 @@ class TestValidation:
         with pytest.raises(ValueError, match="Loss options belong under 'loss_options'"):
             LossConfig.from_mapping({"real_space_density": {"loss_order": 1}})
 
+    @pytest.mark.parametrize(
+        "schedule",
+        [{"start": 0.6}, {"start": 0.6, "end": 1.0, "shape": "linear"}, [0.6, 1.0]],
+        ids=["missing-end", "extra-key", "not-a-mapping"],
+    )
+    def test_weight_schedule_must_give_exactly_start_and_end(self, schedule):
+        with pytest.raises(ValueError, match=r"exactly the keys \['end', 'start'\]"):
+            LossConfig.from_mapping({"real_space_density": {"weight_schedule": schedule}})
+
+    def test_weight_schedule_bounds_are_checked(self):
+        with pytest.raises(ValueError, match="0 <= start <= end <= 1"):
+            LossConfig.from_mapping(
+                {"real_space_density": {"weight_schedule": {"start": 0.8, "end": 0.6}}}
+            )
+
     def test_empty_configuration_is_rejected(self):
         with pytest.raises(ValueError, match="needs at least one loss"):
             LossConfig(())
 
-    def test_negative_weight_is_rejected(self):
-        with pytest.raises(ValueError, match="must be non-negative"):
-            LossConfig((LossEntry(Losses.REAL_SPACE_DENSITY, -1.0),))
+    @pytest.mark.parametrize("weight", [-1.0, float("nan"), float("inf")])
+    def test_negative_or_non_finite_weight_is_rejected(self, weight):
+        with pytest.raises(ValueError, match="must be non-negative and finite"):
+            LossConfig((LossEntry(Losses.REAL_SPACE_DENSITY, weight),))
+
+    @pytest.mark.parametrize("bragg_weight", [-0.1, 1.5, float("nan"), "0.5"])
+    def test_bragg_weight_outside_the_unit_interval_is_rejected(self, bragg_weight):
+        with pytest.raises(ValueError, match=r"bragg_weight must lie in \[0, 1\]"):
+            LossConfig.single(Losses.DIFFUSE_BRAGG, bragg_weight=bragg_weight)
+
+    @pytest.mark.parametrize("batch_partition", [0, -2, 2.5, True])
+    def test_non_positive_integer_batch_partition_is_rejected(self, batch_partition):
+        with pytest.raises(ValueError, match="batch_partition must be a positive integer"):
+            LossConfig.single(Losses.STRUCTURE_FACTOR, batch_partition=batch_partition)
 
     def test_unsupported_file_format_is_rejected(self, tmp_path):
         config_file = tmp_path / "losses.ini"
@@ -175,6 +223,37 @@ class TestWeights:
                     LossEntry(Losses.REAL_SPACE_DENSITY, options={"loss_order": 1}),
                 )
             )
+
+
+class TestMissingInputFiles:
+    """Path options naming files that do not exist are reported before any work."""
+
+    def test_reports_each_path_that_does_not_exist(self, tmp_path):
+        present = tmp_path / "bragg.mtz"
+        present.touch()
+        absent = tmp_path / "diffuse.mtz"
+        config = LossConfig.from_mapping(
+            {
+                "diffuse_bragg": {
+                    "loss_options": {"bragg_target": str(present), "diffuse_target": str(absent)}
+                },
+                "real_space_density": {"loss_options": {"resolution": 1.8}},
+            }
+        )
+
+        assert config.missing_input_files() == {"diffuse_bragg": {"diffuse_target": str(absent)}}
+
+    def test_existing_and_unset_paths_are_not_reported(self, tmp_path):
+        density = tmp_path / "map.ccp4"
+        density.touch()
+        config = LossConfig.from_mapping(
+            {
+                "real_space_density": {"loss_options": {"density": str(density)}},
+                "structure_factor": {},
+            }
+        )
+
+        assert config.missing_input_files() == {}
 
 
 class TestPerProteinOptions:
@@ -230,7 +309,7 @@ class TestPerProteinOptions:
 
         assert config.missing_required_options() == {}
 
-    @pytest.mark.parametrize("loss", list(Losses))
+    @pytest.mark.parametrize("loss", LOSSES_WITH_RESOLUTION)
     @pytest.mark.parametrize("resolution", [0.0, -1.0, float("nan"), float("inf"), "1.8", True])
     def test_each_loss_rejects_an_invalid_resolution(self, loss, resolution):
         with pytest.raises(ValueError, match="resolution must be a positive, finite number"):

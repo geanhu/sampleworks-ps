@@ -1,26 +1,55 @@
 """Tests for atom_array_utils module."""
 
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 import pytest
-from biotite.structure import AtomArray, AtomArrayStack, stack
+from biotite.structure import AtomArray, AtomArrayStack, BondType, stack
 from biotite.structure.filter import filter_polymer
 from biotite.structure.info.groups import amino_acid_names
+from biotite.structure.io.pdbx import CIFFile
 from sampleworks.utils.atom_array_utils import (
     filter_to_common_atoms,
     keep_amino_acids,
     keep_polymer,
     make_normalized_atom_id,
+    parse_structure,
     remove_atoms_with_any_nan_coords,
     remove_hydrogens,
     select_altloc,
+    use_author_numbering,
 )
 
 from tests.conftest import STRUCTURES
+from tests.utils.atom_array_builders import build_test_atom_array
 
 
 STANDARD_AA_NAMES = frozenset(amino_acid_names())
+
+
+@pytest.mark.parametrize("connection_type", ["disulf", "covale"])
+def test_parse_structure_preserves_declared_disulfide_bonds(
+    resources_dir: Path, tmp_path: Path, connection_type: str
+):
+    """Preserve all three crambin disulfides under either CIF connection label."""
+    structure_path = resources_dir / "1CRN" / "1CRN.cif"
+    if connection_type == "covale":
+        cif = CIFFile.read(structure_path)
+        cif.block["struct_conn"]["conn_type_id"] = ["covale"] * 3
+        structure_path = tmp_path / "1CRN_covale.cif"
+        cif.write(structure_path)
+
+    atoms = parse_structure(structure_path)["asym_unit"]
+    sulfur_atoms = atoms[:, (atoms.res_name == "CYS") & (atoms.atom_name == "SG")]
+    assert np.all(sulfur_atoms.chain_id == "A")
+    bonds = sulfur_atoms.bonds.as_array()
+    residue_pairs = {
+        tuple(sorted((sulfur_atoms.res_id[first], sulfur_atoms.res_id[second])))
+        for first, second, _ in bonds
+    }
+    assert residue_pairs == {(3, 40), (4, 32), (16, 26)}
+    assert np.all(bonds[:, 2] == BondType.SINGLE)
 
 
 class TestSelectAltlocBasic:
@@ -667,6 +696,18 @@ class TestFilterToCommonAtomsNormalized:
         struct_chains = struct.chain_id
         np.testing.assert_array_equal(model_chains[m_idx], struct_chains[s_idx])
 
+    def test_model_without_first_chain(self):
+        """A model that leaves out chain A (e.g. a ligand) still pairs chain B with chain B."""
+        model = build_test_atom_array(chain_ids=["B", "C"], res_ids=[1, 1], atom_names=["N", "N"])
+        struct = build_test_atom_array(
+            chain_ids=["A", "B", "C"], res_ids=[1, 1, 1], atom_names=["N", "N", "N"]
+        )
+        _, (m_idx, s_idx) = filter_to_common_atoms(
+            model, struct, normalize_ids=True, return_indices=True
+        )
+        np.testing.assert_array_equal(model.chain_id[m_idx], ["B", "C"])
+        np.testing.assert_array_equal(struct.chain_id[s_idx], ["B", "C"])
+
     def test_1vme_normalized_atom_names_align(self, structure_1vme):
         """Normalized matching of 1vme chain A vs B produces atom-level alignment."""
         arr = structure_1vme["asym_unit"]
@@ -954,3 +995,105 @@ class TestRemoveAtomsWithAnyNanCoords:
 
         with pytest.raises(ValueError, match="Cannot remove atoms from empty AtomArray\|Stack"):
             remove_atoms_with_any_nan_coords(atom_stack)
+
+
+def _labeled_array(n_atoms: int = 4) -> AtomArray:
+    """Four CA atoms on label chain A, numbered 1..4, as atomworks loads them."""
+    atom_array = AtomArray(n_atoms)
+    atom_array.coord = np.arange(3 * n_atoms, dtype=float).reshape(n_atoms, 3)
+    atom_array.set_annotation("chain_id", np.array(["A"] * n_atoms))
+    atom_array.set_annotation("res_id", np.arange(1, n_atoms + 1))
+    atom_array.set_annotation("atom_name", np.array(["CA"] * n_atoms))
+    return atom_array
+
+
+class TestUseAuthorNumbering:
+    """Tests for use_author_numbering."""
+
+    def test_relabels_from_author_columns(self):
+        """res_id and chain_id take the author values, negative numbers included."""
+        atom_array = _labeled_array()
+        atom_array.set_annotation("auth_seq_id", np.array(["-11", "-10", "365", "366"]))
+        atom_array.set_annotation("auth_asym_id", np.array(["P", "P", "P", "P"]))
+
+        result = use_author_numbering(atom_array)
+
+        assert result is atom_array
+        assert list(cast(np.ndarray, result.res_id)) == [-11, -10, 365, 366]
+        assert list(cast(np.ndarray, result.chain_id)) == ["P"] * 4
+
+    def test_keeps_the_replaced_ids_as_label_annotations(self):
+        """The res_id and chain_id that were loaded stay on the array under the label names."""
+        atom_array = _labeled_array()
+        atom_array.set_annotation("auth_seq_id", np.array(["-11", "-10", "365", "366"]))
+        atom_array.set_annotation("auth_asym_id", np.array(["P", "P", "P", "P"]))
+
+        result = use_author_numbering(atom_array)
+
+        assert list(result.get_annotation("label_seq_id")) == [1, 2, 3, 4]
+        assert list(result.get_annotation("label_asym_id")) == ["A"] * 4
+
+    def test_second_call_keeps_the_label_annotations(self):
+        """Relabeling twice does not put the author ids into the label annotations."""
+        atom_array = _labeled_array()
+        atom_array.set_annotation("auth_seq_id", np.array(["-11", "-10", "365", "366"]))
+        atom_array.set_annotation("auth_asym_id", np.array(["P", "P", "P", "P"]))
+
+        result = use_author_numbering(use_author_numbering(atom_array))
+
+        assert list(cast(np.ndarray, result.res_id)) == [-11, -10, 365, 366]
+        assert list(cast(np.ndarray, result.chain_id)) == ["P"] * 4
+        assert list(result.get_annotation("label_seq_id")) == [1, 2, 3, 4]
+        assert list(result.get_annotation("label_asym_id")) == ["A"] * 4
+
+    @pytest.mark.parametrize("non_integer", [".", "?", "100A"])
+    def test_non_integer_author_number_raises(self, non_integer: str):
+        """One atom without an integer auth_seq_id fails the whole relabeling."""
+        atom_array = _labeled_array()
+        atom_array.set_annotation("auth_seq_id", np.array(["10", non_integer, "12", "13"]))
+        atom_array.set_annotation("auth_asym_id", np.array(["P", "P", "P", "P"]))
+
+        with pytest.raises(ValueError, match="non-integer auth_seq_id"):
+            use_author_numbering(atom_array)
+
+        assert list(cast(np.ndarray, atom_array.res_id)) == [1, 2, 3, 4]
+        assert list(cast(np.ndarray, atom_array.chain_id)) == ["A"] * 4
+        assert "label_seq_id" not in atom_array.get_annotation_categories()
+
+    @pytest.mark.parametrize(
+        ("present_annotations", "missing_annotation"),
+        [
+            ((), "auth_seq_id"),
+            (("auth_seq_id",), "auth_asym_id"),
+            (("auth_asym_id",), "auth_seq_id"),
+        ],
+    )
+    def test_missing_author_annotation_raises(
+        self, present_annotations: tuple[str, ...], missing_annotation: str
+    ):
+        """An array loaded without both author columns is an error, not a silent no-op."""
+        atom_array = _labeled_array()
+        for name in present_annotations:
+            atom_array.set_annotation(name, np.array(["5", "6", "7", "8"]))
+
+        with pytest.raises(ValueError, match=f"no {missing_annotation}"):
+            use_author_numbering(atom_array)
+
+        assert list(cast(np.ndarray, atom_array.res_id)) == [1, 2, 3, 4]
+        assert list(cast(np.ndarray, atom_array.chain_id)) == ["A"] * 4
+
+    def test_stack_shares_the_relabeling(self):
+        """A stack's models share per-atom annotations, so every model is relabeled."""
+        atom_array = _labeled_array()
+        atom_array.set_annotation("auth_seq_id", np.array(["5", "6", "7", "8"]))
+        atom_array.set_annotation("auth_asym_id", np.array(["B"] * 4))
+        atom_stack = stack([atom_array, atom_array.copy()])
+
+        result = use_author_numbering(atom_stack)
+
+        assert isinstance(result, AtomArrayStack)
+        for model in result:
+            assert list(cast(np.ndarray, model.res_id)) == [5, 6, 7, 8]
+            assert list(cast(np.ndarray, model.chain_id)) == ["B"] * 4
+            assert list(model.get_annotation("label_seq_id")) == [1, 2, 3, 4]
+            assert list(model.get_annotation("label_asym_id")) == ["A"] * 4

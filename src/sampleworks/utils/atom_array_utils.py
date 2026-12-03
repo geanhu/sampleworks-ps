@@ -1,5 +1,6 @@
 import re
 import warnings
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast, Literal, overload
@@ -9,7 +10,7 @@ import numpy as np
 from atomworks import parse
 from atomworks.io.transforms.atom_array import ensure_atom_array_stack
 from atomworks.io.utils.ccd import ChainType, UNKNOWN_AA
-from atomworks.io.utils.io_utils import load_any
+from atomworks.io.utils.io_utils import infer_pdb_file_type, load_any
 from atomworks.io.utils.sequence import get_1_from_3_letter_code, get_3_from_1_letter_code
 from biotite.structure import AtomArray, AtomArrayStack, filter_amino_acids, filter_polymer, stack
 from biotite.structure.io.pdbx import CIFFile, set_structure
@@ -44,7 +45,10 @@ def parse_selection_string(selection: str) -> tuple[str | None, int | None, int 
     """Parse a selection string like 'chain A and resi 326-339'.
 
     Supports both residue ranges ('resi 10-50') and single residues ('resi 10').
-    For single residues, resi_start and resi_end will be equal.
+    For single residues, resi_start and resi_end will be equal. Keywords match in
+    any case, but the chain ID keeps its case because author chain IDs can be
+    lowercase. Residue numbers may be negative, as author numbering allows
+    (e.g. 'resi -5--1').
 
     Parameters
     ----------
@@ -59,9 +63,9 @@ def parse_selection_string(selection: str) -> tuple[str | None, int | None, int 
     # Parse "chain X and resi N-M" format and generalizations of that.
     chain = re.search(r"chain\s+(\w+)", selection, re.IGNORECASE)
     if chain is not None:
-        chain = chain.group(1).upper()
+        chain = chain.group(1)
 
-    residues = re.search(r"resi\s+(\d+)(?:-(\d+))?", selection, re.IGNORECASE)
+    residues = re.search(r"resi\s+(-?\d+)(?:-(-?\d+))?", selection, re.IGNORECASE)
     if residues is not None:
         resi_start = int(residues.group(1))
         resi_end = int(residues.group(2)) if residues.group(2) else resi_start
@@ -145,7 +149,7 @@ def get_mask_from_old_selection_string(
     return mask
 
 
-def parse_structure(path: str | Path) -> dict[str, Any]:
+def parse_structure(path: str | Path, extra_fields: list[str] | None = None) -> dict[str, Any]:
     """Parse a structure with the options used by Sampleworks production kwargs in
     guidance.
 
@@ -153,6 +157,9 @@ def parse_structure(path: str | Path) -> dict[str, Any]:
     ----------
     path : str | Path
         Path to a PDB or mmCIF structure file.
+    extra_fields : list[str] | None
+        ``atom_site`` columns to load as annotations on top of atomworks' defaults
+        (which already include ``auth_seq_id``), e.g. ``["auth_asym_id"]``.
 
     Returns
     -------
@@ -164,7 +171,129 @@ def parse_structure(path: str | Path) -> dict[str, Any]:
         Path(path),
         hydrogen_policy="remove",
         add_missing_atoms=False,
+        add_bond_types_from_struct_conn=["covale", "disulf"],
         ccd_mirror_path=None,
+        extra_fields=extra_fields,
+    )
+
+
+def use_author_numbering(atom_array: AtomArray | AtomArrayStack) -> AtomArray | AtomArrayStack:
+    """Relabel ``res_id`` and ``chain_id`` from the author columns of a loaded mmCIF.
+
+    Atomworks loads mmCIF with ``use_author_fields=False``, so ``res_id`` and ``chain_id`` are
+    ``label_seq_id`` and ``label_asym_id``. Evaluation selections and atom pairing use the
+    author numbering, ``auth_seq_id`` and ``auth_asym_id``, which a reference and an output
+    share even when their label columns differ, so the evaluators call this right after
+    loading.
+
+    Side effect: ``res_id`` and ``chain_id`` are overwritten in place from the ``auth_seq_id``
+    and ``auth_asym_id`` annotations (load with them in ``extra_fields``). The values they
+    replace are kept as ``label_seq_id`` and ``label_asym_id`` annotations, so a structure
+    can still be written with both numberings. An array that already has those two
+    annotations keeps them, which also makes a second call harmless. Loaded with ``load_any``,
+    an atom outside a polymer has ``label_seq_id`` -1, biotite's value for ``.``.
+
+    Parameters
+    ----------
+    atom_array : AtomArray | AtomArrayStack
+        Structure loaded from mmCIF. A stack shares its per-atom annotations across models.
+
+    Returns
+    -------
+    AtomArray | AtomArrayStack
+        The same object, relabeled.
+
+    Raises
+    ------
+    ValueError
+        If the ``auth_seq_id`` or ``auth_asym_id`` annotation is missing. A PDB file never has
+        them (``has_author_columns``): it is on its author numbering as loaded.
+    ValueError
+        If any atom's ``auth_seq_id`` is not an integer. Keeping the label number for such
+        atoms would mix two numberings in one array.
+    """
+    categories = atom_array.get_annotation_categories()
+    missing_annotations = [
+        name for name in ("auth_seq_id", "auth_asym_id") if name not in categories
+    ]
+    if missing_annotations:
+        raise ValueError(
+            f"The structure has no {' and no '.join(missing_annotations)} annotation. Load an "
+            "mmCIF file with both in extra_fields; a PDB file is already on its author numbering."
+        )
+    auth_seq_id = np.asarray(atom_array.auth_seq_id).astype(str)
+    is_integer = np.char.isdigit(np.char.lstrip(auth_seq_id, "-"))
+    if not is_integer.all():
+        non_integer_values = sorted(set(auth_seq_id[~is_integer]))
+        raise ValueError(
+            f"{np.count_nonzero(~is_integer)} atoms have a non-integer auth_seq_id "
+            f"({non_integer_values[:5]}); author numbering needs an integer on every atom."
+        )
+    for label_annotation, loaded_annotation in (
+        ("label_seq_id", "res_id"),
+        ("label_asym_id", "chain_id"),
+    ):
+        if label_annotation not in categories:
+            atom_array.set_annotation(
+                label_annotation, atom_array.get_annotation(loaded_annotation).copy()
+            )
+    atom_array.res_id = auth_seq_id.astype(int)
+    atom_array.chain_id = np.asarray(atom_array.auth_asym_id).astype(str)
+    return atom_array
+
+
+def has_author_columns(path: Path | str) -> bool:
+    """Whether a structure file has author ids in columns of their own.
+
+    mmCIF has ``auth_*`` columns beside its ``label_*`` columns. A PDB file has one numbering,
+    the author's, which loads straight into ``res_id`` and ``chain_id``, and biotite's PDB
+    reader rejects the ``auth_*`` fields.
+
+    Parameters
+    ----------
+    path : Path | str
+        Path to the structure file (PDB, mmCIF, etc.)
+
+    Returns
+    -------
+    bool
+        True for mmCIF and BinaryCIF, False for every other format.
+    """
+    return infer_pdb_file_type(Path(path)) in ("cif", "bcif")
+
+
+def load_with_author_numbering(
+    path: Path | str, extra_fields: Sequence[str] = ("occupancy", "b_factor")
+) -> AtomArray | AtomArrayStack:
+    """Load every altloc of a structure file, numbered by its author columns.
+
+    Selection strings are written in author numbering, so every loader whose result a
+    selection is applied to, or generated from, loads through here.
+
+    Parameters
+    ----------
+    path : Path | str
+        Path to the structure file (PDB, mmCIF, etc.)
+    extra_fields : Sequence[str]
+        Annotations to load besides the author columns. Altlocs load properly only with
+        ``occupancy`` among them.
+
+    Returns
+    -------
+    AtomArray | AtomArrayStack
+        Loaded structure with ``res_id`` and ``chain_id`` on the author numbering. From mmCIF
+        it also carries the file's label ids as ``label_seq_id`` and ``label_asym_id``
+        (``use_author_numbering``); a PDB file has no label ids and comes back as loaded.
+    """
+    structure_path = Path(path)
+    if not has_author_columns(structure_path):
+        return load_any(structure_path, altloc="all", extra_fields=list(extra_fields))
+    return use_author_numbering(
+        load_any(
+            structure_path,
+            altloc="all",
+            extra_fields=[*extra_fields, "auth_seq_id", "auth_asym_id"],
+        )
     )
 
 
@@ -181,10 +310,10 @@ def load_structure_with_altlocs(path: Path, model: int = 0) -> AtomArray:
     Returns
     -------
     AtomArray
-        Loaded structure with occupancy and B-factor data
+        Loaded structure with occupancy and B-factor data, on the author numbering
+        (``load_with_author_numbering``).
     """
-    # Currently, we need to specify extra_fields=["occupancy"] to load altlocs properly
-    atom_array = load_any(path, altloc="all", extra_fields=["occupancy", "b_factor"])
+    atom_array = load_with_author_numbering(path)
     if isinstance(atom_array, AtomArrayStack):
         atom_array = cast(AtomArray, atom_array[model])
     return atom_array
@@ -738,11 +867,22 @@ def make_atom_id(arr: AtomArray | AtomArrayStack) -> np.ndarray:
     )
 
 
-def make_normalized_atom_id(arr: AtomArray | AtomArrayStack) -> np.ndarray:
+def make_normalized_atom_id(
+    arr: AtomArray | AtomArrayStack, chain_ids: Collection[str] | None = None
+) -> np.ndarray:
     """Like ``make_atom_id`` but with sequential 0-based residue numbering per chain.
 
     Handles numbering differences between representations (Boltz 0-based,
     PDB author numbering, etc.).
+
+    Parameters
+    ----------
+    arr
+        Atoms to label.
+    chain_ids
+        Chain IDs to rank chains over, a superset of ``arr``'s. Defaults to ``arr``'s own
+        chain IDs. Arrays compared against each other must share it when one of them lacks
+        some of the other's chains, or their chain ranks disagree.
 
     Returns
     -------
@@ -755,7 +895,7 @@ def make_normalized_atom_id(arr: AtomArray | AtomArrayStack) -> np.ndarray:
 
     # Sorted so the index assignment is stable regardless of input ordering.
     unique_chains = sorted(set(chain_id))
-    chain_to_idx = {c: i for i, c in enumerate(unique_chains)}
+    chain_to_idx = {c: i for i, c in enumerate(sorted(chain_ids or unique_chains))}
 
     # Assign sequential 0-based seq_pos per chain.
     seq_pos = np.empty(len(res_id), dtype=np.int64)
@@ -775,6 +915,32 @@ def make_normalized_atom_id(arr: AtomArray | AtomArrayStack) -> np.ndarray:
         seq_pos[mask] = override[mask]
 
     return np.array([f"{chain_to_idx[c]}_{s}_{a}" for c, s, a in zip(chain_id, seq_pos, atom_name)])
+
+
+def follows_in_chain(atom_array: AtomArray, previous: int, current: int) -> bool:
+    """Whether the residue starting at ``current`` directly follows the one at ``previous``.
+
+    Insertion codes (the letters in 52, 52A, 52B, 53) number residues inserted after a
+    ``res_id``, so a direct successor in the same chain has either the next ``res_id`` or the
+    same ``res_id`` with a different insertion code. Any larger step is a chain break.
+
+    Parameters
+    ----------
+    atom_array
+        Structure the two residues belong to.
+    previous, current
+        Indices of the first atom of each residue, ``previous`` first in array order.
+
+    Returns
+    -------
+    bool
+        True if the two residues are consecutive in their chain.
+    """
+    if atom_array.chain_id[previous] != atom_array.chain_id[current]:
+        return False
+    step = atom_array.res_id[current] - atom_array.res_id[previous]
+    inserted = step == 0 and atom_array.ins_code[current] != atom_array.ins_code[previous]
+    return bool(step == 1 or inserted)
 
 
 @overload
@@ -856,8 +1022,16 @@ def filter_to_common_atoms(
             )
 
     # Find common atom IDs across all structures
-    id_fn = make_normalized_atom_id if normalize_ids else make_atom_id
-    all_ids = [id_fn(array) for array in arrays]
+    if normalize_ids:
+        # Arrays whose chains are all named in the largest array's chains (e.g. a model that
+        # leaves out ligands or waters) rank chains over that set; otherwise chains may have
+        # been renamed and each array ranks its own.
+        chain_sets = [set(cast(np.ndarray, array.chain_id)) for array in arrays]
+        largest = max(chain_sets, key=len)
+        shared = largest if all(chains <= largest for chains in chain_sets) else None
+        all_ids = [make_normalized_atom_id(array, shared) for array in arrays]
+    else:
+        all_ids = [make_atom_id(array) for array in arrays]
 
     common_ids = all_ids[0]
     for ids in all_ids[1:]:
@@ -963,14 +1137,15 @@ def load_conformer_pairs(
     Returns
     -------
     atom_array : AtomArray
-        The structure (model 0 of an ensemble) for resolving selections and altloc masks.
+        The structure (model 0 of an ensemble) for resolving selections and altloc masks, on
+        the author numbering (``load_with_author_numbering``).
     conformer_ids : list[str]
         Altloc IDs, or ``model_<i>`` labels for an ensemble.
     pair_arrays : dict[tuple[str, str], tuple[AtomArrayStack, AtomArrayStack]]
         ``(id_i, id_j) -> (conformer_i, conformer_j)`` for ``i < j``, each a one-frame stack
         with matched atoms. Empty when fewer than two conformers exist.
     """
-    structure = load_any(path, altloc="all", extra_fields=["occupancy", "b_factor"])
+    structure = load_with_author_numbering(path)
     if isinstance(structure, AtomArrayStack) and structure.stack_depth() > 1:
         conformer_ids = [f"model_{i}" for i in range(structure.stack_depth())]
         pair_arrays = {

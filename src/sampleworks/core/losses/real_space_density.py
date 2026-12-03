@@ -9,6 +9,8 @@ from loguru import logger
 
 from sampleworks.core.forward_models.xray.real_space_density import (
     DifferentiableTransformer,
+    scale_map,
+    use_cuda_density_kernels,
     XMap_torch,
 )
 from sampleworks.core.forward_models.xray.real_space_density_deps.qfit.sf import (
@@ -19,10 +21,38 @@ from sampleworks.core.forward_models.xray.real_space_density_deps.qfit.sf import
 from sampleworks.core.forward_models.xray.real_space_density_deps.qfit.volume import (
     XMap,
 )
-from sampleworks.core.losses.options import RealSpaceDensityOptions
+from sampleworks.core.losses.options import (
+    ELECTRON_SCATTERING_TABLES,
+    RealSpaceDensityOptions,
+    SCATTERING_TABLES,
+    XRAY_SCATTERING_TABLES,
+)
+from sampleworks.core.losses.protocol import LossInputs
 from sampleworks.core.losses.registry import LossBuildContext
 from sampleworks.utils.elements import elements_to_scattering_indices
 from sampleworks.utils.torch_utils import try_gpu
+
+
+def neutral_gemmi_elements() -> dict[str, gemmi.Element]:
+    """Map each scattering-index symbol to the neutral gemmi element it scatters as.
+
+    gemmi's IT92 and C4322 tables cover neutral atoms only, so the charge suffix is
+    dropped (``Fe2+`` scatters as ``Fe``). Symbols gemmi does not recognize -- the
+    ``'?'`` placeholder and qFit's valence pseudo-elements -- are left out and fall
+    to the caller's zero-fill.
+
+    Returns
+    -------
+    dict[str, gemmi.Element]
+        Neutral gemmi element for every recognized key of
+        :data:`ELEMENT_TO_SCATTERING_INDEX`.
+    """
+    elements = {}
+    for element in ELEMENT_TO_SCATTERING_INDEX:
+        gemmi_element = gemmi.Element(element.rstrip("+-0123456789"))
+        if gemmi_element.atomic_number != 0:
+            elements[element] = gemmi_element
+    return elements
 
 
 def it92_structure_factors() -> dict[str, list[list[float]]]:
@@ -30,22 +60,37 @@ def it92_structure_factors() -> dict[str, list[list[float]]]:
 
     IT92 is four Gaussians plus a constant. The constant takes the sixth ``a``
     slot and the fifth pair is zero, which is how the six-term integrand already
-    reads a row, so no change downstream. Symbols gemmi does not recognise -- the
-    ``'?'`` placeholder and qFit's valence pseudo-elements -- are left out and
-    fall to the caller's zero-fill.
+    reads a row, so no change downstream.
+
+    Returns
+    -------
+    dict[str, list[list[float]]]
+        ``[a, b]`` coefficient rows, each of length 6, keyed by element symbol.
     """
     factors = {}
-    for element in ELEMENT_TO_SCATTERING_INDEX:
-        # IT92 tabulates neutral atoms, so the charge suffix is dropped: Fe2+ -> Fe.
-        gemmi_element = gemmi.Element(element.rstrip("+-0123456789"))
-        if gemmi_element.atomic_number == 0:
-            continue
+    for element, gemmi_element in neutral_gemmi_elements().items():
         it92 = gemmi_element.it92
         factors[element] = [[*it92.a, 0.0, it92.c], [*it92.b, 0.0, 0.0]]
     return factors
 
 
-SCATTERING_TABLES = ("wk1995", "it1992", "electron")
+def c4322_structure_factors() -> dict[str, list[list[float]]]:
+    """C4322 electron scattering coefficients from gemmi, laid out like the Peng table.
+
+    C4322 (International Tables Vol. C, Table 4.3.2.2) is five Gaussians with no
+    constant term, the same layout as ELECTRON_SCATTERING_FACTORS (Peng et al. 1996),
+    which is what the em branch of the density integrand reads.
+
+    Returns
+    -------
+    dict[str, list[list[float]]]
+        ``[a, b]`` coefficient rows, each of length 5, keyed by element symbol.
+    """
+    factors = {}
+    for element, gemmi_element in neutral_gemmi_elements().items():
+        c4322 = gemmi_element.c4322
+        factors[element] = [list(c4322.a), list(c4322.b)]
+    return factors
 
 
 def resolve_scattering_table(em_mode: bool, scattering_table: str | None) -> str:
@@ -67,7 +112,7 @@ def resolve_scattering_table(em_mode: bool, scattering_table: str | None) -> str
     Raises
     ------
     ValueError
-        If the name is unknown, or an X-ray table is paired with ``em_mode`` or the
+        If the name is unknown, or an X-ray table is paired with ``em_mode`` or an
         electron table without it.
     """
     if scattering_table is None:
@@ -76,14 +121,16 @@ def resolve_scattering_table(em_mode: bool, scattering_table: str | None) -> str
         raise ValueError(
             f"Unknown scattering_table {scattering_table!r}; use one of {SCATTERING_TABLES}."
         )
-    # TODO(#466): wire gemmi's electron table (C4322) so em_mode has a gemmi option.
-    if em_mode and scattering_table != "electron":
+    if em_mode and scattering_table in XRAY_SCATTERING_TABLES:
         raise ValueError(
             f"scattering_table={scattering_table!r} is an X-ray table and cannot be used "
-            "with em_mode; use 'electron' (gemmi's electron table, C4322, is not wired up)."
+            f"with em_mode; use one of {ELECTRON_SCATTERING_TABLES}."
         )
-    if not em_mode and scattering_table == "electron":
-        raise ValueError("scattering_table='electron' needs em_mode; use 'wk1995' or 'it1992'.")
+    if not em_mode and scattering_table in ELECTRON_SCATTERING_TABLES:
+        raise ValueError(
+            f"scattering_table={scattering_table!r} needs em_mode; "
+            f"use one of {XRAY_SCATTERING_TABLES}."
+        )
     return scattering_table
 
 
@@ -108,9 +155,11 @@ def setup_scattering_params(
     scattering_table
         Table name as in Phenix: ``"wk1995"`` (Waasmaier & Kirfel 1995, the qFit
         table above), ``"it1992"`` (International Tables for Crystallography
-        Vol. C, Table 6.1.1.4, read from gemmi) or ``"electron"`` (Peng et al.
-        1996). ``None`` takes the mode's default, ``"electron"`` for ``em_mode``
-        and ``"wk1995"`` otherwise; see :func:`resolve_scattering_table`.
+        Vol. C, Table 6.1.1.4, read from gemmi), ``"electron"`` (Peng et al.
+        1996, built in) or ``"c4322"`` (International Tables Vol. C, Table
+        4.3.2.2, read from gemmi). ``None`` takes the mode's default,
+        ``"electron"`` for ``em_mode`` and ``"wk1995"`` otherwise; see
+        :func:`resolve_scattering_table`.
 
     Returns
     -------
@@ -128,6 +177,8 @@ def setup_scattering_params(
         structure_factors = it92_structure_factors()
     elif scattering_table == "electron":
         structure_factors = ELECTRON_SCATTERING_FACTORS
+    elif scattering_table == "c4322":
+        structure_factors = c4322_structure_factors()
     else:
         structure_factors = ATOM_STRUCTURE_FACTORS
     n_coeffs = len(structure_factors["C"][0])
@@ -277,6 +328,7 @@ class RealSpaceLossFunction:
         em: bool = False,
         loss_order: int = 2,
         device: torch.device | None = None,
+        allow_torch_fallback: bool = False,
     ):
         """Hardcoded loss function for now, L1 or L2 loss for fitting real space
         electron density.
@@ -293,6 +345,9 @@ class RealSpaceLossFunction:
             scattering_params=scattering_params,
             em=em,
             device=device,
+            use_cuda_kernels=use_cuda_density_kernels(
+                device, allow_torch_fallback=allow_torch_fallback
+            ),
         )
 
         # TODO: selection doesn't do anything right now
@@ -309,35 +364,33 @@ class RealSpaceLossFunction:
         else:
             raise ValueError("Invalid loss_order, must be 1 or 2")
 
-    def precompute_unique_combinations(
-        self,
-        elements: Int[torch.Tensor, "batch n_atoms"],
-        b_factors: Float[torch.Tensor, "batch n_atoms"],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Pre-compute unique (element, b_factor) combinations for vmap compatibility.
+        # Set by prepare(); None means every call finds the unique pairs itself.
+        self._unique_combinations: Float[torch.Tensor, "n_unique 2"] | None = None
+        self._inverse_indices: Int[torch.Tensor, "*batch n_atoms"] | None = None
 
-        This allows torch.unique to be called outside of vmap contexts, avoiding
-        the dynamic shapes.
+    def prepare(self, loss_inputs: LossInputs, *, device: torch.device | str = "cpu") -> None:
+        """Find the unique (element, B-factor) pairs of the loss inputs once.
+
+        An atom's density depends only on its element and B-factor, so the forward
+        model integrates each unique pair once and indexes the result back onto the
+        atoms. Finding the pairs here instead of on every call takes ``torch.unique``,
+        whose output shape depends on the data, out of ``__call__``, so a prepared
+        loss runs under ``torch.vmap``. Preparing is optional: an unprepared loss
+        finds the pairs on every call.
 
         Parameters
         ----------
-        elements: torch.Tensor
-            Atomic elements, shape [batch n_atoms]
-        b_factors: torch.Tensor
-            Per-atom B-factors, shape [batch n_atoms]
-
-        Returns
-        -------
-        tuple[torch.Tensor, torch.Tensor]
-            unique_combinations: Unique (element, b_factor) pairs
-            inverse_indices: Indices to reconstruct original from unique
+        loss_inputs
+            Inputs every later ``__call__`` is fed. Only ``elements`` and
+            ``b_factors`` are read.
+        device
+            PyTorch device the unique pairs and their inverse indices are placed on.
         """
-        device = self.device
-        elements_flat = elements.reshape(-1)
-        b_factors_flat = b_factors.reshape(-1)
-        combined = torch.stack([elements_flat, b_factors_flat], dim=1)
+        elements = loss_inputs.elements
+        combined = torch.stack([elements.reshape(-1), loss_inputs.b_factors.reshape(-1)], dim=1)
         unique_combinations, inverse_indices = torch.unique(combined, dim=0, return_inverse=True)
-        return unique_combinations.to(device), inverse_indices.to(device)
+        self._unique_combinations = unique_combinations.to(device)
+        self._inverse_indices = inverse_indices.reshape(elements.shape).to(device)
 
     def structure_to_loss_input(
         self, structure: dict
@@ -359,8 +412,6 @@ class RealSpaceLossFunction:
         elements: Int[torch.Tensor, "batch n_atoms"],
         b_factors: Float[torch.Tensor, "batch n_atoms"],
         occupancies: Float[torch.Tensor, "batch n_atoms"],
-        unique_combinations: torch.Tensor | None = None,
-        inverse_indices: torch.Tensor | None = None,
     ) -> Float[torch.Tensor, ""]:
         """Pure function for computing loss. Call .backward() on this to get gradients
         w.r.t. input.
@@ -370,28 +421,37 @@ class RealSpaceLossFunction:
         coordinates: Float[torch.Tensor, "batch n_atoms 3"]
             Atomic coordinates
         elements: Int[torch.Tensor, "batch n_atoms"]
-            Atomic elements
+            Atomic elements. After :meth:`prepare`, these and ``b_factors`` must be
+            the ones it was given; their unique pairs are not looked up again.
         b_factors: Float[torch.Tensor, "batch n_atoms"]
             Per-atom B-factor
         occupancies: Float[torch.Tensor, "batch n_atoms"]
             Per-atom occupancies
-        unique_combinations: torch.Tensor | None, optional
-            Pre-computed unique (element, b_factor) pairs for vmap compatibility
-        inverse_indices: torch.Tensor | None, optional
-            Pre-computed inverse indices for vmap compatibility
 
         Returns
         -------
         torch.Tensor
             Loss value
+
+        Raises
+        ------
+        ValueError
+            If the loss was prepared for inputs of a different shape.
         """
+        if self._inverse_indices is not None and elements.shape != self._inverse_indices.shape:
+            raise ValueError(
+                f"elements has shape {tuple(elements.shape)} but prepare() was given loss "
+                f"inputs of shape {tuple(self._inverse_indices.shape)}. Call prepare() with "
+                "the loss inputs the loss is evaluated on."
+            )
+
         density: torch.Tensor = self.transformer(
             coordinates=coordinates,
             elements=elements,
             b_factors=b_factors,
             occupancies=occupancies,
-            unique_combinations=unique_combinations,
-            inverse_indices=inverse_indices,
+            unique_combinations=self._unique_combinations,
+            inverse_indices=self._inverse_indices,
         ).sum(0)  # sum over batch dimension
 
         return self.loss(density, self.transformer.xmap.array)
@@ -435,6 +495,11 @@ def build_real_space_density_loss(
 
     logger.debug(f"Loading density map from {options.density}")
     xmap = XMap.fromfile(options.density, resolution=options.resolution)
+    # The forward model places symmetry copies on the map's own grid, so a cropped map must
+    # be expanded to the unit cell. P1 maps are left as they are: canonical_unit_cell drops
+    # the origin that cryo-EM maps carry, and the identity operation needs no expansion.
+    if len(xmap.unit_cell.space_group.symop_list) > 1 and not xmap.is_canonical_unit_cell():
+        xmap = xmap.canonical_unit_cell()
 
     logger.debug("Setting up scattering parameters")
     atom_array = context.structure["asym_unit"]
@@ -445,11 +510,27 @@ def build_real_space_density_loss(
     selection_mask = atom_array.occupancy > 0
     logger.info(f"Selected {selection_mask.sum()} atoms with occupancy > 0")
 
-    return RealSpaceLossFunction(
+    loss = RealSpaceLossFunction(
         xmap,
         scattering_params,
         selection_mask,
         em=options.em,
         loss_order=options.loss_order,
         device=device,
+        allow_torch_fallback=options.allow_torch_fallback,
     )
+
+    # Experimental maps come in arbitrary units (sigma-scaled X-ray, raw cryo-EM) while the
+    # transformer computes absolute density. Scale the target map to the input structure's
+    # computed density, as qFit does, so the loss fits the map's shape rather than its level.
+    inputs = loss.structure_to_loss_input(context.structure)
+    target = loss.transformer.xmap.array
+    with torch.no_grad():
+        model_density = loss.transformer(**inputs).sum(0).to(target.dtype)
+        mask = loss.transformer.create_mask(inputs["coordinates"].reshape(-1, 3), radius=2.0)
+        loss.transformer.xmap.array = scale_map(target, model_density, mask)
+    logger.info(
+        f"Scaled target map to the input structure's computed density within 2 A of its atoms: "
+        f"masked std {target[mask].std():.3g} -> {loss.transformer.xmap.array[mask].std():.3g}"
+    )
+    return loss

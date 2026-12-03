@@ -1,8 +1,12 @@
 """Shared pytest fixtures for sampleworks tests."""
 
+import atexit
 import importlib
 import inspect
+import os
+import shutil
 import sys
+import tempfile
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from importlib.resources import files
@@ -19,6 +23,19 @@ _project_root = Path(__file__).parent.parent
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
+# protpardelle.env raises on import without a model_params directory, so pick one before
+# sampleworks.utils.imports sets PROTPARDELLE_AVAILABLE; a throwaway one suits random weights.
+_PROTPARDELLE_BUILTIN_PARAMS = (
+    Path(getsitepackages()[0]) / "release_data" / "protpardelle" / "model_params"
+)
+if "PROTPARDELLE_MODEL_PARAMS" not in os.environ:
+    if _PROTPARDELLE_BUILTIN_PARAMS.is_dir():
+        os.environ["PROTPARDELLE_MODEL_PARAMS"] = str(_PROTPARDELLE_BUILTIN_PARAMS)
+    else:
+        _model_params_dir = tempfile.mkdtemp(prefix="protpardelle_model_params_")
+        os.environ["PROTPARDELLE_MODEL_PARAMS"] = _model_params_dir
+        atexit.register(shutil.rmtree, _model_params_dir, ignore_errors=True)
+
 from atomworks.io.parser import parse, parse_atom_array
 from atomworks.io.utils.io_utils import load_any
 from biotite.structure import AtomArray, AtomArrayStack, stack
@@ -34,6 +51,7 @@ from sampleworks.utils.guidance_constants import (
 )
 from sampleworks.utils.guidance_script_arguments import _resolve_checkpoint
 from sampleworks.utils.imports import (
+    BIOEMU2_AVAILABLE,
     BOLTZ_AVAILABLE,
     PROTENIX_AVAILABLE,
     PROTPARDELLE_AVAILABLE,
@@ -69,6 +87,7 @@ def seq_5i09_deposited() -> str:
 
 
 if TYPE_CHECKING:
+    from sampleworks.models.bioemu2.wrapper import BioEmu2Wrapper
     from sampleworks.models.boltz.wrapper import (
         Boltz1Wrapper,
         Boltz2Wrapper,
@@ -91,6 +110,9 @@ if PROTPARDELLE_AVAILABLE:
 
 if RF3_AVAILABLE:
     from sampleworks.models.rf3.wrapper import RF3Wrapper
+
+if BIOEMU2_AVAILABLE:
+    from sampleworks.models.bioemu2.wrapper import BioEmu2Wrapper
 
 
 def _import_from_path(path: str) -> Any:
@@ -187,6 +209,14 @@ MODEL_WRAPPER_REGISTRY: dict[StructurePredictor, ComponentInfo] = {
         requires_checkpoint=True,
         annotate_fn_path="sampleworks.models.protpardelle.wrapper.annotate_structure_for_protpardelle",
         conditioning_type_path="sampleworks.models.protpardelle.wrapper.ProtpardelleConditioning",
+        requires_out_dir=False,
+    ),
+    StructurePredictor.BIOEMU2: ComponentInfo(
+        name="bioemu2",
+        module_path="sampleworks.models.bioemu2.wrapper.BioEmu2Wrapper",
+        requires_checkpoint=True,
+        annotate_fn_path="sampleworks.models.bioemu2.wrapper.annotate_structure_for_bioemu2",
+        conditioning_type_path="sampleworks.models.bioemu2.wrapper.BioEmu2Conditioning",
         requires_out_dir=False,
     ),
 }
@@ -783,14 +813,7 @@ def rf3_wrapper(rf3_checkpoint_path: Path):  # will run on Fabric device
 def protpardelle_checkpoint_path() -> Path:
     if not PROTPARDELLE_AVAILABLE:
         pytest.skip("Protpardelle dependencies not installed in this environment")
-    import os
-
-    # where we will eventually install the checkpoint on our containers.
-    builtin_path = Path(getsitepackages()[0]) / "release_data" / "protpardelle" / "model_params"
-
-    # if the user specifies a path to the model_params directory, use that instead.
-    path = Path(os.environ.get("PROTPARDELLE_MODEL_PARAMS", builtin_path))
-    path = path / "weights/cc89_epoch415.pth"
+    path = Path(os.environ["PROTPARDELLE_MODEL_PARAMS"]) / "weights/cc89_epoch415.pth"
     if not path.exists():
         pytest.skip(f"Protpardelle checkpoint not found at {path}")
     return path
@@ -807,6 +830,28 @@ def protpardelle_wrapper(protpardelle_checkpoint_path: Path, device: torch.devic
         checkpoint_path=protpardelle_checkpoint_path,
         device=device,
     )
+
+
+@pytest.fixture(scope="session")
+def bioemu2_checkpoint_path() -> Path:
+    if not BIOEMU2_AVAILABLE:
+        pytest.skip("BioEmu2 dependencies not installed in this environment")
+    from sampleworks.utils.guidance_script_arguments import _resolve_checkpoint
+
+    # The released checkpoint uses cuEquivariance kernels that have no CPU path.
+    if not torch.cuda.is_available():
+        pytest.skip("The BioEmu2 checkpoint requires CUDA")
+    try:
+        return Path(_resolve_checkpoint("bioemu2"))
+    except ValueError as error:
+        pytest.skip(str(error))
+
+
+@pytest.fixture(scope="session")
+def bioemu2_wrapper(bioemu2_checkpoint_path: Path, device: torch.device):
+    if not BIOEMU2_AVAILABLE:
+        pytest.skip("BioEmu2 dependencies not installed in this environment")
+    return BioEmu2Wrapper(checkpoint_path=bioemu2_checkpoint_path, device=device)
 
 
 @pytest.fixture

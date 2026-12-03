@@ -67,18 +67,27 @@ def opt(
     )
 
 
+def _is_finite_number(value: Any) -> bool:
+    # A config file can hand over a string or a bool; reject it here rather than
+    # let math.isfinite raise a TypeError that callers do not catch.
+    is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    return is_number and math.isfinite(value)
+
+
 def _check_resolution(resolution: float | None):
     # Zero, negative or non-finite values otherwise surface as a division by zero
     # or an empty reflection set inside a worker, after the model has loaded.
     if resolution is None:
         return
-    # A config file can hand over a string or a bool; reject it here rather than
-    # let math.isfinite raise a TypeError that callers do not catch.
-    is_number = isinstance(resolution, (int, float)) and not isinstance(resolution, bool)
-    if not (is_number and math.isfinite(resolution) and resolution > 0):
+    if not (_is_finite_number(resolution) and resolution > 0):
         raise ValueError(
             f"resolution must be a positive, finite number of Angstroms; got {resolution}."
         )
+
+
+XRAY_SCATTERING_TABLES = ("wk1995", "it1992")
+ELECTRON_SCATTERING_TABLES = ("electron", "c4322")
+SCATTERING_TABLES = XRAY_SCATTERING_TABLES + ELECTRON_SCATTERING_TABLES
 
 
 @dataclass(frozen=True)
@@ -92,11 +101,18 @@ class RealSpaceDensityOptions:
     scattering_table: str | None = opt(
         None,
         help="Scattering table, as in Phenix (default: electron with --em, otherwise wk1995)",
-        choices=("wk1995", "it1992", "electron"),
+        choices=SCATTERING_TABLES,
+    )
+    allow_torch_fallback: bool = opt(
+        False,
+        help="Use the slower PyTorch density path when the CUDA density kernel failed to "
+        "build (default: fail)",
     )
 
     def __post_init__(self):
         _check_resolution(self.resolution)
+        if not isinstance(self.allow_torch_fallback, bool):
+            raise ValueError("allow_torch_fallback must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -135,6 +151,10 @@ class StructureFactorOptions:
 
     def __post_init__(self):
         _check_resolution(self.resolution)
+        if type(self.batch_partition) is not int or self.batch_partition <= 0:
+            raise ValueError(
+                f"batch_partition must be a positive integer, got {self.batch_partition!r}."
+            )
 
 
 @dataclass(frozen=True)
@@ -190,6 +210,74 @@ class DiffuseBraggOptions:
 
     def __post_init__(self):
         _check_resolution(self.resolution)
+        # A NaN weight would otherwise slip past the required-target check, which
+        # compares it against 0 and 1, and fail only once the loss is built.
+        if not (_is_finite_number(self.bragg_weight) and 0.0 <= self.bragg_weight <= 1.0):
+            raise ValueError(
+                f"bragg_weight must lie in [0, 1] to be a convex mixture; got {self.bragg_weight}."
+            )
+
+
+@dataclass(frozen=True)
+class BondGeometryOptions:
+    """Options for :class:`~sampleworks.core.losses.geometry.BondGeometryLoss`."""
+
+    bond_tolerance: float = opt(
+        0.2, help="Bond-length deviation from ideal, in Angstroms, that costs nothing"
+    )
+    clash_padding: float = opt(
+        0.4,
+        help="Angstroms added to the sum of covalent radii below which non-bonded atoms clash",
+    )
+    bond_power: int = opt(2, help="Exponent on the bond-length hinge", choices=(1, 2))
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.bond_power, int)
+            or isinstance(self.bond_power, bool)
+            or self.bond_power not in (1, 2)
+        ):
+            raise ValueError(f"bond_power must be 1 or 2; got {self.bond_power!r}.")
+        for name in ("bond_tolerance", "clash_padding"):
+            value = getattr(self, name)
+            is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not (is_number and math.isfinite(value) and value >= 0):
+                raise ValueError(f"{name} must be a finite, non-negative distance; got {value!r}.")
+
+
+@dataclass(frozen=True)
+class CCDBoundsOptions:
+    """Options for the CCD bound-violation penalty.
+
+    See :class:`~sampleworks.core.losses.ccd_bounds.CCDBoundsLossFunction`. Defaults are
+    Boltz-2's ``PoseBustersPotential`` buffers.
+    """
+
+    bond_buffer: float = opt(0.125, help="Relative widening of CCD bond-length bounds")
+    angle_buffer: float = opt(0.125, help="Relative widening of CCD 1-3 distance bounds")
+    clash_buffer: float = opt(
+        0.10, help="Relative lowering of the lower bound of other intra-residue pairs"
+    )
+
+
+@dataclass(frozen=True)
+class MolProbityOptions:
+    """Options for the soft MolProbity score.
+
+    See :class:`~sampleworks.core.losses.molprobity.MolProbityLossFunction`.
+    """
+
+    outlier_softness: float = opt(
+        0.5,
+        help="Width, in natural-log units of the contour value, of the soft rotamer and "
+        "Ramachandran outlier indicators",
+    )
+    clash_chunk_size: int = opt(
+        2048, help="Rows of the pairwise-distance matrix searched for clashes at a time"
+    )
+    skip_polar_pairs: bool = opt(
+        False, help="Leave N/O pairs (hydrogen bonds, without hydrogens) out of the clashscore"
+    )
 
 
 def option_type(options_cls: type, name: str) -> Any:

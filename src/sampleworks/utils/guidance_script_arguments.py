@@ -7,6 +7,7 @@ import os
 import sys
 import typing
 from dataclasses import dataclass, field
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ _CHECKPOINT_ENV_VARS = {
     "boltz2": "BOLTZ2_CHECKPOINT",
     "rf3": "RF3_CHECKPOINT",
     "protenix": "PROTENIX_CHECKPOINT",
+    "bioemu2": "BIOEMU2_CHECKPOINT",
 }
 
 _CHECKPOINT_CANDIDATES = {
@@ -55,7 +57,14 @@ _CHECKPOINT_CANDIDATES = {
         "/mnt/diffuse-shared/raw/checkpoints/protenix_base_default_v0.5.0.pt",
         ".pixi/envs/protenix-dev/lib/python3.12/site-packages/release_data/checkpoint/protenix_base_default_v0.5.0.pt",
     ],
+    "bioemu2": [
+        "/checkpoints/bioemu2-preview/checkpoint.ckpt",
+        "/mnt/diffuse-shared/raw/checkpoints/bioemu2-preview/checkpoint.ckpt",
+    ],
 }
+
+# Files a checkpoint needs in its own directory; a candidate without them is skipped.
+_CHECKPOINT_SIDECARS = {"bioemu2": ("config.yaml",)}
 
 
 def _resolve_checkpoint(model_key: str) -> str:
@@ -64,33 +73,46 @@ def _resolve_checkpoint(model_key: str) -> str:
     Model-specific environment variables from :data:`_CHECKPOINT_ENV_VARS` win
     when set. Otherwise, candidates from :data:`_CHECKPOINT_CANDIDATES` are
     tried in order, starting with baked-in ``/checkpoints/`` paths and then
-    ACTL shared-storage and legacy development locations.
+    ACTL shared-storage and legacy development locations. A candidate counts only
+    if the files in :data:`_CHECKPOINT_SIDECARS` sit beside it.
+
+    Parameters
+    ----------
+    model_key : str
+        Model name, e.g. ``"boltz2"`` or ``"bioemu2"``.
+
+    Returns
+    -------
+    str
+        Path to the checkpoint.
+
+    Raises
+    ------
+    ValueError
+        If the model has no candidates or none of them exists with its sidecar files.
     """
     env_var = _CHECKPOINT_ENV_VARS.get(model_key)
     candidates = []
     if env_var and os.environ.get(env_var):
         candidates.append(os.environ[env_var])
     candidates.extend(_CHECKPOINT_CANDIDATES.get(model_key, []))
-    for candidate in candidates:
-        resolved = Path(candidate).expanduser()
-        if resolved.exists():
-            return str(resolved)
-    # Nothing found – return the primary (baked-in) path so the error message
-    # points the user to the expected location.
-    resolved = candidates[0] if candidates else ""
-    if not resolved:
+    if not candidates:
         raise ValueError(
             f"Running guidance requires a model checkpoint for '{model_key}'. "
             f"Provide --model-checkpoint or bake checkpoints into /checkpoints/."
         )
-    if not Path(resolved).exists():
-        env_hint = _CHECKPOINT_ENV_VARS.get(model_key, "a checkpoint env var")
-        raise ValueError(
-            f"Model checkpoint for '{model_key}' was not found. Checked: {candidates}. "
-            f"Provide --model-checkpoint or set {env_hint}."
-        )
+    sidecars = _CHECKPOINT_SIDECARS.get(model_key, ())
+    for candidate in candidates:
+        resolved = Path(candidate).expanduser()
+        if resolved.exists() and all(resolved.with_name(name).exists() for name in sidecars):
+            return str(resolved)
 
-    return resolved
+    beside = f" with {', '.join(sidecars)} beside it" if sidecars else ""
+    env_hint = _CHECKPOINT_ENV_VARS.get(model_key, "a checkpoint env var")
+    raise ValueError(
+        f"Model checkpoint for '{model_key}'{beside} was not found. Checked: {candidates}. "
+        f"Provide --model-checkpoint or set {env_hint}."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -137,10 +159,17 @@ def _remap_container_path(path_str: str) -> str:
 def get_checkpoint(args: argparse.Namespace) -> str | None:
     """Resolve a model checkpoint path from an argparse namespace.
 
-    Looks for a ``model_checkpoint`` attribute on *args*.
-    Empty strings are treated as missing values.
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed arguments from a parser that registers ``--model-checkpoint``.
+
+    Returns
+    -------
+    str or None
+        The checkpoint path, or ``None`` when it was left unset or blank.
     """
-    value = getattr(args, "model_checkpoint", None)
+    value = args.model_checkpoint
     if value is not None and str(value).strip() != "":
         return str(value)
 
@@ -203,7 +232,6 @@ _LATENT_OPT_ATTRS = (
     "outer_steps",
     "anchor_weight",
     "max_grad_norm",
-    "bond_length_weight",
 )
 
 # Attributes set dynamically by add_*_args helpers that should be copied
@@ -220,7 +248,7 @@ _DYNAMIC_ATTRS = [
     "guidance_weight",
     "guidance_interval",
     # latent optimization (IT-opt) -- must be listed here or from_cli() drops the parsed
-    # values and _run_guidance()'s getattr(args, ...) always sees the defaults (flags = no-ops).
+    # values and _run_guidance() always sees the defaults (flags = no-ops).
     *_LATENT_OPT_ATTRS,
     # model-specific
     "model_checkpoint",
@@ -229,6 +257,8 @@ _DYNAMIC_ATTRS = [
     "disable_chiral_features",
     "track_chiral_features",
     "protpardelle_config_path",
+    "bioemu2_mode",
+    "bioemu2_no_msa_server",
     # generic (overridable)
     "ensemble_size",
     "recycling_steps",
@@ -251,13 +281,15 @@ class GuidanceConfig:
     guidance_type: str | GuidanceType
     log_path: str
     output_dir: str = "output"
-    partial_diffusion_step: int = 0
+    # Reverse-time fractions in [0, 1], not step counts: a step number only means something
+    # relative to a model's num_diffusion_steps, which differs per model (see #246).
+    partial_diffusion_start: float = 0.0
     loss_order: int = 2
     resolution: float | None = None
     device: str = ""
     gradient_normalization: bool = False
     em: bool = False
-    guidance_start: int = -1
+    guidance_start: float = 0.0
     augmentation: bool = False
     align_to_input: bool = False
     alignment_reverse_diffusion: bool | None = None
@@ -388,10 +420,10 @@ class GuidanceConfig:
             density=None,  # mirrored from the loss configuration in __post_init__
             model_name=model_name,
             guidance_type=guidance_type,
-            log_path=getattr(args, "log_path", None) or "",
+            log_path=args.log_path,
             output_dir=args.output_dir,
-            partial_diffusion_step=args.partial_diffusion_step,
-            device=getattr(args, "device", "") or "",
+            partial_diffusion_start=args.partial_diffusion_start,
+            device=args.device,
             gradient_normalization=args.gradient_normalization,
             guidance_start=args.guidance_start,
             augmentation=args.augmentation,
@@ -452,6 +484,8 @@ class GuidanceConfig:
 
     def __post_init__(self):
         """Set up guidance config for a given model and guidance type"""
+        self._validate_step_fractions()
+
         try:
             _GUIDANCE_ARG_ADDERS[self.guidance_type](self)
         except KeyError:
@@ -463,6 +497,38 @@ class GuidanceConfig:
             raise ValueError(f"Unknown model type: {self.model_name}")
 
         self._reconcile_loss_config()
+
+    def _validate_step_fractions(self):
+        """Reject out-of-range ``partial_diffusion_start`` / ``guidance_start``.
+
+        Both are reverse-time fractions of the diffusion schedule, converted to a step
+        index downstream as ``int(fraction * num_steps)``. This is the single
+        construction chokepoint (``from_cli``, grid-search ``build_args_for_process_pool``,
+        and direct construction all reach it), so catching bad values here stops them
+        before a job is pickled into the queue (#411).
+
+        ``partial_diffusion_start`` is bounded on ``[0, 1)``: ``1.0`` maps to the final
+        step, leaving an empty ``range(num_steps, num_steps)`` sampling loop. ``guidance_start``
+        is bounded on ``[0, 1]``: ``1.0`` simply means guidance is never applied. ``0.0`` is
+        the default for both (full diffusion / guide from the first step).
+
+        Raises
+        ------
+        ValueError
+            If either fraction falls outside its allowed range.
+        """
+        if not 0.0 <= self.partial_diffusion_start < 1.0:
+            raise ValueError(
+                "partial_diffusion_start must be a reverse-time fraction in [0, 1), "
+                f"got {self.partial_diffusion_start}. It is a fraction of the diffusion "
+                "schedule, not a step count (see #246)."
+            )
+        if not 0.0 <= self.guidance_start <= 1.0:
+            raise ValueError(
+                "guidance_start must be a reverse-time fraction in [0, 1], "
+                f"got {self.guidance_start}. It is a fraction of the diffusion schedule, "
+                "not a step count (see #246)."
+            )
 
     def _reconcile_loss_config(self):
         """Keep ``loss_config`` and the flat density fields agreeing with each other.
@@ -525,8 +591,12 @@ class GuidanceConfig:
             self.method = job.method
 
         if job.model_name == StructurePredictor.RF3:
-            self.disable_chiral_features = getattr(args, "disable_chiral_features", False)
-            self.track_chiral_features = getattr(args, "track_chiral_features", False)
+            self.disable_chiral_features = args.disable_chiral_features
+            self.track_chiral_features = args.track_chiral_features
+
+        if job.model_name == StructurePredictor.BIOEMU2:
+            self.bioemu2_mode = getattr(args, "bioemu2_mode", "equilibrium")
+            self.bioemu2_no_msa_server = getattr(args, "bioemu2_no_msa_server", False)
 
         if job.scaler == GuidanceType.FK_STEERING:
             self.guidance_weight = job.gradient_weight
@@ -537,9 +607,7 @@ class GuidanceConfig:
             self.ensemble_size = job.ensemble_size
         elif job.scaler == GuidanceType.LATENT_OPT:
             for attr in _LATENT_OPT_ATTRS:
-                value = getattr(args, attr, None)
-                if value is not None:
-                    setattr(self, attr, value)
+                setattr(self, attr, getattr(args, attr))
             self.ensemble_size = job.ensemble_size
         else:
             self.step_size = job.gradient_weight
@@ -617,6 +685,7 @@ def loss_config_from_args(
 
     Only what was given is recorded: defaults are not materialized and required
     options are not checked, so a grid search can still fill in per-protein data.
+    Path options that were given must name existing files.
 
     Parameters
     ----------
@@ -646,13 +715,25 @@ def loss_config_from_args(
 
     if args.loss_config is None:
         try:
-            return LossConfig.single(args.loss_type, **loss_options_from_args(args))
+            config = LossConfig.single(args.loss_type, **loss_options_from_args(args))
         except ValueError as error:
             parser.error(str(error))
-    try:
-        return LossConfig.from_file(args.loss_config)
-    except (OSError, ValueError) as error:
-        parser.error(f"--loss-config {args.loss_config}: {error}")
+    else:
+        try:
+            config = LossConfig.from_file(args.loss_config)
+        except (OSError, ValueError) as error:
+            parser.error(f"--loss-config {args.loss_config}: {error}")
+
+    missing_files = config.missing_input_files()
+    if missing_files:
+        parser.error(
+            "; ".join(
+                f"the {loss} loss's {option} file does not exist: {path}"
+                for loss, files in missing_files.items()
+                for option, path in files.items()
+            )
+        )
+    return config
 
 
 def add_loss_args(parser: argparse.ArgumentParser, loss: Losses | str):
@@ -742,15 +823,19 @@ def add_generic_args(parser: argparse.ArgumentParser | GuidanceConfig):
     )
     parser.add_argument("--output-dir", type=str, default="output", help="Output directory")
     parser.add_argument(
-        "--log-path", type=str, default=None, help="Log file path (default: output-dir/run.log)"
+        "--log-path", type=str, default="", help="Log file path (default: output-dir/run.log)"
     )
     parser.add_argument(
-        "--partial-diffusion-step",
-        type=int,
-        default=0,
-        help="Diffusion step to start from",
+        "--partial-diffusion-start",
+        type=float,
+        default=0.0,
+        help="Reverse-time fraction in [0, 1) to start partial diffusion from "
+        "(0 = full diffusion). A fraction, not a step count, so it is portable across "
+        "models with different schedules.",
     )
-    parser.add_argument("--device", type=str, default=None, help="Device (cuda/cpu, auto-detect)")
+    parser.add_argument(
+        "--device", type=str, default="", help="Device, e.g. cuda:0 or cpu (default: auto-detect)"
+    )
     parser.add_argument(
         "--gradient-normalization",
         action="store_true",
@@ -758,9 +843,10 @@ def add_generic_args(parser: argparse.ArgumentParser | GuidanceConfig):
     )
     parser.add_argument(
         "--guidance-start",
-        type=int,
-        default=-1,
-        help="Step to start guidance (default: -1, starts immediately)",
+        type=float,
+        default=0.0,
+        help="Reverse-time fraction in [0, 1] after which to start applying guidance "
+        "(default: 0.0, starts immediately). A fraction, not a step count.",
     )
     parser.add_argument(
         "--augmentation",
@@ -967,11 +1053,44 @@ def add_protpardelle_specific_args(parser: argparse.ArgumentParser | GuidanceCon
             "(default: auto-resolved from /checkpoints/ or pixi env)"
         ),
     )
+    default_ppdl_config = files("sampleworks.data").joinpath("cc89_epoch415.yaml")
     parser.add_argument(
         "--protpardelle-config-path",
         type=str,
+        default=default_ppdl_config,
+        help=f"Path to the Protpardelle model config YAML "
+        f"(default: bundled cc89 config at {default_ppdl_config})",
+    )
+
+
+def add_bioemu2_specific_args(parser: argparse.ArgumentParser | GuidanceConfig):
+    """Add CLI arguments specific to BioEmu2 guidance runs."""
+    parser.add_argument(
+        "--model-checkpoint",
+        type=str,
         default=None,
-        help="Path to the Protpardelle model config YAML (default: bundled cc89 config)",
+        help=(
+            "Path to the BioEmu2 checkpoint.ckpt, with config.yaml beside it "
+            "(default: $BIOEMU2_CHECKPOINT or auto-resolved from /checkpoints/)"
+        ),
+    )
+    parser.add_argument(
+        "--bioemu2-mode",
+        type=str,
+        default="equilibrium",
+        choices=["equilibrium", "structure"],
+        help="BioEmu2 sampling mode: equilibrium ensemble or single folded structure",
+    )
+    parser.add_argument(
+        "--msa-path",
+        type=str,
+        default=None,
+        help="A3M file, JSON {chain_id: a3m}, or none to query the ColabFold server",
+    )
+    parser.add_argument(
+        "--bioemu2-no-msa-server",
+        action="store_true",
+        help="Without --msa-path, use single-sequence MSAs instead of querying ColabFold",
     )
 
 
@@ -981,6 +1100,7 @@ _MODEL_ARG_ADDERS: dict[str, Any] = {
     "protenix": add_protenix_specific_args,
     "rf3": add_rf3_specific_args,
     "protpardelle": add_protpardelle_specific_args,
+    "bioemu2": add_bioemu2_specific_args,
 }
 
 
@@ -1008,14 +1128,6 @@ def add_latent_opt_args(parser: argparse.ArgumentParser | GuidanceConfig):
     )
     parser.add_argument(
         "--max-grad-norm", type=float, default=1.0, help="Per-latent gradient-clip threshold"
-    )
-    parser.add_argument(
-        "--bond-length-weight",
-        type=float,
-        default=5e-5,
-        help="Weight of the coordinate-space bond-geometry penalty (bond-length + steric-clash "
-        "hinges) added to the IT-opt loss. Default 5e-5 = smallest weight that fixes mean clash "
-        "while keeping density fit and diversity; use 1e-3 for median clash 0; 0 disables it",
     )
 
 

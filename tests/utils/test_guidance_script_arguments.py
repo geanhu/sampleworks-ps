@@ -6,12 +6,15 @@ import json
 import pickle
 from argparse import Namespace
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 from sampleworks.utils.guidance_constants import GuidanceType, StructurePredictor
 from sampleworks.utils.guidance_script_arguments import (
+    _CHECKPOINT_CANDIDATES,
     _remap_container_path,
+    _resolve_checkpoint,
     get_checkpoint,
     GuidanceConfig,
     JobConfig,
@@ -93,9 +96,9 @@ def test_get_checkpoint_reads_model_checkpoint():
     assert get_checkpoint(args) == "/tmp/model.ckpt"
 
 
-def test_get_checkpoint_returns_none_when_missing():
-    """get_checkpoint should return None when model_checkpoint is absent."""
-    args = Namespace()
+def test_get_checkpoint_returns_none_when_unset():
+    """get_checkpoint should return None when --model-checkpoint was left unset."""
+    args = Namespace(model_checkpoint=None)
 
     assert get_checkpoint(args) is None
 
@@ -110,6 +113,28 @@ def test_get_checkpoint_treats_empty_string_as_missing():
 # ============================================================================
 # populate_config_for_guidance_type tests
 # ============================================================================
+
+
+def _grid_search_args(**overrides: Any) -> Namespace:
+    """Build the grid-search namespace fields populate_config_for_guidance_type reads.
+
+    Parameters
+    ----------
+    **overrides
+        Fields to replace, keyed by argparse destination.
+
+    Returns
+    -------
+    Namespace
+        Grid-search parser defaults with ``overrides`` applied.
+    """
+    defaults = {
+        "model_checkpoint": "",
+        "disable_chiral_features": False,
+        "track_chiral_features": False,
+        "step_scaler_type": "noisespace",
+    }
+    return Namespace(**(defaults | overrides))
 
 
 def _build_job(model: StructurePredictor) -> JobConfig:
@@ -149,7 +174,7 @@ def test_populate_config_resolves_checkpoint_when_none_provided(_mock_resolve, m
 
     config.populate_config_for_guidance_type(
         _build_job(model_wrapper_type),
-        Namespace(use_tweedie=False, step_scaler_type="noisespace"),
+        _grid_search_args(),
     )
 
     assert config.model_checkpoint == "/checkpoints/mock.ckpt"
@@ -171,15 +196,28 @@ def test_populate_config_uses_model_checkpoint_argument(model_wrapper_type):
         )
         mock_resolve.reset_mock()
 
-        args = Namespace(
-            model_checkpoint="/tmp/custom.ckpt",
-            use_tweedie=False,
-            step_scaler_type="noisespace",
-        )
+        args = _grid_search_args(model_checkpoint="/tmp/custom.ckpt")
         config.populate_config_for_guidance_type(_build_job(model_wrapper_type), args)
         mock_resolve.assert_not_called()
 
     assert config.model_checkpoint == "/tmp/custom.ckpt"
+
+
+def test_resolve_checkpoint_skips_bioemu2_checkpoint_without_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A BioEmu2 checkpoint counts only once its config.yaml sits beside it."""
+    checkpoint = tmp_path / "checkpoint.ckpt"
+    checkpoint.touch()
+    monkeypatch.setenv("BIOEMU2_CHECKPOINT", str(checkpoint))
+    # Shared-storage candidates exist on GPU runners; only the env var is under test.
+    monkeypatch.setitem(_CHECKPOINT_CANDIDATES, "bioemu2", [])
+
+    with pytest.raises(ValueError, match="config.yaml"):
+        _resolve_checkpoint("bioemu2")
+
+    (tmp_path / "config.yaml").touch()
+    assert _resolve_checkpoint("bioemu2") == str(checkpoint)
 
 
 # ============================================================================
@@ -448,14 +486,16 @@ def test_job_result_migrates_legacy_model_pickle() -> None:
 # ============================================================================
 
 
-def test_latent_opt_cli_flags_reach_the_config():
+def test_latent_opt_cli_flags_reach_the_config(tmp_path: Path):
     """Every --guidance-type latent_opt flag must land on the GuidanceConfig.
 
     Regression guard: these attribute names have to be listed in
     ``_DYNAMIC_ATTRS`` or ``from_cli`` silently drops the parsed values and
-    ``_run_guidance``'s ``getattr(args, ...)`` falls back to the defaults, making
-    every flag a no-op. Passing *non-default* values here catches that.
+    ``_run_guidance`` reads the defaults instead, making every flag a no-op.
+    Passing *non-default* values here catches that.
     """
+    density = tmp_path / "d.ccp4"
+    density.touch()
     config = GuidanceConfig.from_cli(
         argv=[
             "--protein",
@@ -463,7 +503,7 @@ def test_latent_opt_cli_flags_reach_the_config():
             "--structure",
             "s.cif",
             "--density",
-            "d.ccp4",
+            str(density),
             "--resolution",
             "1.8",
             "--output-dir",
@@ -479,8 +519,6 @@ def test_latent_opt_cli_flags_reach_the_config():
             "0.7",  # default 0.0
             "--max-grad-norm",
             "2.0",  # default 1.0
-            "--bond-length-weight",
-            "0.001",  # default 5e-5
         ],
         model_name="protenix",
         guidance_type="latent_opt",
@@ -491,7 +529,6 @@ def test_latent_opt_cli_flags_reach_the_config():
     assert config.outer_steps == 5
     assert config.anchor_weight == pytest.approx(0.7)
     assert config.max_grad_norm == pytest.approx(2.0)
-    assert config.bond_length_weight == pytest.approx(0.001)
 
 
 # Loss configuration on GuidanceConfig
@@ -607,3 +644,25 @@ def test_run_metadata_survives_a_round_trip_through_the_output_cif(tmp_path):
     reread = CIFFile.read(str(written)).block["sampleworks"]
     stored = json.loads(reread["loss_config"].as_item())
     assert stored["real_space_density"]["loss_options"]["resolution"] == 1.8
+
+
+def test_populate_config_passes_bioemu2_flags():
+    """Grid-search jobs carry the BioEmu2 flags into the guidance config."""
+    config = GuidanceConfig(
+        protein="protein",
+        structure="/tmp/structure.cif",
+        density="/tmp/density.mrc",
+        model_name=StructurePredictor.BIOEMU2,
+        guidance_type=GuidanceType.PURE_GUIDANCE,
+        log_path="/tmp/output/run.log",
+    )
+    args = Namespace(
+        model_checkpoint="/tmp/checkpoint.ckpt",
+        step_scaler_type="noisespace",
+        bioemu2_mode="structure",
+        bioemu2_no_msa_server=True,
+    )
+    config.populate_config_for_guidance_type(_build_job(StructurePredictor.BIOEMU2), args)
+
+    assert getattr(config, "bioemu2_mode") == "structure"
+    assert getattr(config, "bioemu2_no_msa_server") is True

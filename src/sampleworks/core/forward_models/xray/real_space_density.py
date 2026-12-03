@@ -7,7 +7,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from numpy.typing import NDArray
+from torch.utils.checkpoint import checkpoint
 
+from .real_space_density_deps.ops import CUDA_LOAD_ERROR
 from .real_space_density_deps.ops.dilate_points_cuda import dilate_atom_centric
 from .real_space_density_deps.qfit.spacegroups import GetSpaceGroup
 from .real_space_density_deps.qfit.unitcell import UnitCell
@@ -208,88 +210,6 @@ class XMap_torch:
         xmap_writer.array = density
         xmap_writer.tofile(filename)
 
-    def apply_symmetry(
-        self,
-        density: torch.Tensor,
-    ) -> torch.Tensor:
-        """Apply crystallographic symmetry operations to density maps in batch.
-
-        Parameters
-        ----------
-        density: torch.Tensor
-            Input density grid of shape (batch_size, *grid_shape).
-
-        Returns
-        -------
-        torch.Tensor
-            Symmetry-expanded density grid.
-        """
-        batch_size = density.shape[0]
-        grid_shape = density.shape[1:]
-        device = density.device
-        n_ops = len(self.R_matrices)
-
-        base_coords = torch.stack(
-            torch.meshgrid(*[torch.arange(s, device=device) for s in grid_shape], indexing="ij"),
-            dim=-1,
-        ).float()  # [z, y, x, 3]
-
-        base_coords = base_coords.reshape(1, -1, 3)  # [1, z*y*x, 3]
-        grid_shape_tensor = torch.tensor(grid_shape, device=device)
-        grid_shape_tensor_xyz = torch.tensor(
-            grid_shape[::-1], device=device, dtype=self.t_vectors.dtype
-        )  # [nx, ny, nz]
-
-        base_coords_xyz = base_coords[..., [2, 1, 0]]  # [1, z*y*x, 3] -> (x,y,z order)
-
-        # Apply rotation to (x, y, z) coordinates
-        rotated_coords_xyz = torch.matmul(
-            base_coords_xyz, self.R_matrices.transpose(-1, -2)
-        )  # [1, z*y*x, 3] @ [n_ops, 3, 3] -> [n_ops, z*y*x, 3] (x,y,z order)
-
-        # Apply translation scaled by (nx, ny, nz)
-        translated_coords_xyz = rotated_coords_xyz + self.t_vectors.unsqueeze(
-            1
-        ) * grid_shape_tensor_xyz.view(1, 1, 3)  # [n_ops, z*y*x, 3] (x,y,z order)
-
-        translated_coords_zyx = translated_coords_xyz[
-            ..., [2, 1, 0]
-        ]  # [n_ops, z*y*x, 3] (z,y,x order)
-        translated_coords_zyx = translated_coords_zyx % grid_shape_tensor.view(
-            1, 1, 3
-        )  # Apply modulo in z,y,x order
-
-        transformed_coords = translated_coords_zyx.reshape(
-            n_ops, *grid_shape, 3
-        )  # [n_ops, z, y, x, 3] (z,y,x order)
-
-        # Normalize coordinates to [-1, 1] for grid_sample
-        normalized_coords = (
-            transformed_coords
-            / grid_shape_tensor.view(1, 1, 1, 1, 3)  # Use z,y,x shape for normalization
-        ) * 2 - 1
-
-        transposed_density = density.unsqueeze(0)  # [1, batch_size, z, y, x]
-        expanded_density = transposed_density.expand(
-            n_ops, batch_size, *grid_shape
-        )  # [n_ops, batch_size, z, y, x]
-        normalized_coords_xyz = normalized_coords[
-            ..., [2, 1, 0]
-        ]  # [n_ops, z, y, x, 3] (x,y,z order for sampling)
-
-        transformed_density = F.grid_sample(
-            expanded_density,  # Input: [n_ops, batch_size, z, y, x] (N, C, D, H, W)
-            # Grid: [n_ops, z, y, x, 3] (N, D, H, W, 3) expected order (x,y,z)
-            normalized_coords_xyz,
-            mode="bilinear",
-            align_corners=False,
-            padding_mode="border",
-        )  # Result: [n_ops, batch_size, z, y, x]
-
-        summed_density = transformed_density.sum(dim=0)  # [batch_size, z, y, x]
-
-        return summed_density
-
     def downsample_to_resolution(
         self,
         target_resolution: float,
@@ -404,6 +324,54 @@ class XMap_torch:
         )
 
 
+def use_cuda_density_kernels(
+    device: torch.device,
+    *,
+    allow_torch_fallback: bool = False,
+    kernel_load_error: str | None = CUDA_LOAD_ERROR,
+) -> bool:
+    """Decide whether density is computed with the compiled CUDA kernel.
+
+    On a CUDA device the kernel is required unless ``allow_torch_fallback`` is set, so a
+    missing build fails at setup rather than silently running the slower PyTorch path.
+
+    Parameters
+    ----------
+    device
+        Device the density is computed on.
+    allow_torch_fallback
+        Use the PyTorch path, with a warning, when the kernel failed to build.
+    kernel_load_error
+        Why the kernel failed to build, or None if it built.
+
+    Returns
+    -------
+    bool
+        True to use the CUDA kernel, False for the PyTorch path.
+
+    Raises
+    ------
+    RuntimeError
+        If ``device`` is CUDA, the kernel failed to build, and fallback is not allowed.
+    """
+    if device.type != "cuda":
+        return False
+    if kernel_load_error is None:
+        return True
+    if not allow_torch_fallback:
+        raise RuntimeError(
+            f"The CUDA density kernel failed to build ({kernel_load_error}). Install the "
+            "CUDA toolchain it needs, or pass --allow-torch-fallback (allow_torch_fallback "
+            "in a --loss-config file) to use the slower PyTorch density path."
+        )
+    warnings.warn(
+        f"The CUDA density kernel failed to build ({kernel_load_error}); using the slower "
+        "PyTorch density path because allow_torch_fallback is set.",
+        stacklevel=2,
+    )
+    return False
+
+
 class DifferentiableTransformer(torch.nn.Module):
     """Differentiable transformation of atomic coordinates to electron density.
 
@@ -452,6 +420,16 @@ class DifferentiableTransformer(torch.nn.Module):
         self.unit_cell = xmap.unit_cell
         if space_group is not None:
             self.unit_cell.space_group = GetSpaceGroup(space_group)
+        # Symmetry copies and periodic wrapping are computed on the map's own grid, which
+        # is only the crystal's frame when the map spans exactly one unit cell.
+        if (
+            len(self.unit_cell.space_group.symop_list) > 1
+            and not xmap.xmap.is_canonical_unit_cell()
+        ):
+            raise ValueError(
+                "The map does not span exactly one unit cell, so symmetry copies would land "
+                "in the wrong place. Expand it first with XMap.canonical_unit_cell()."
+            )
 
         self.grid_shape = xmap.shape
 
@@ -572,21 +550,8 @@ class DifferentiableTransformer(torch.nn.Module):
             radial_densities = radial_densities.to(dtype=self.dtype).float()
             radial_derivatives = radial_derivatives.to(dtype=self.dtype).float()
 
-            grid_shape_tensor = torch.tensor(self.grid_shape, device=self.device)
-
-            grid_coor_rot = torch.einsum(
-                "rji,bni->brnj",
-                self.xmap.R_matrices,
-                grid_coordinates,
-            )
-
-            # Apply fractional translation scaled by (nx, ny, nz)
-            grid_coor_rot += self.xmap.t_vectors.unsqueeze(1) * grid_shape_tensor.flip(0).view(
-                1, 1, 3
-            )
-
             final_density = dilate_atom_centric(
-                grid_coor_rot,
+                self._symmetry_expand(grid_coordinates),
                 occupancies,
                 radial_densities,
                 radial_derivatives,
@@ -600,30 +565,58 @@ class DifferentiableTransformer(torch.nn.Module):
             radial_densities = self._compute_radial_densities(
                 elements, b_factors, unique_combinations, inverse_indices
             ).to(dtype=self.dtype)
-            base_density = dilate_points_torch(
-                grid_coordinates,
-                active,
-                occupancies,
+            # Dilate every symmetry copy of every atom, as the CUDA kernel does: flatten
+            # [batch, ops, atoms, 3] to [batch, ops * atoms, 3] (ops outer, atoms inner)
+            # and repeat the per-atom inputs over ops in the same order.
+            n_ops = len(self.xmap.R_matrices)
+            symmetry_coordinates = self._symmetry_expand(grid_coordinates)
+            final_density = dilate_points_torch(
+                symmetry_coordinates.reshape(symmetry_coordinates.shape[0], -1, 3),
+                active.repeat(1, n_ops),
+                occupancies.repeat(1, n_ops),
                 lmax,
-                radial_densities,
+                radial_densities.repeat(1, n_ops, 1),
                 self.density_params.rstep,
                 self.density_params.rmax,
                 self.grid_to_cartesian,
                 self.grid_shape,
             )
 
-            final_density = self.xmap.apply_symmetry(base_density)
-
         return final_density
+
+    def _symmetry_expand(self, grid_coordinates: torch.Tensor) -> torch.Tensor:
+        """Apply the space group's symmetry operations to atom grid coordinates.
+
+        Parameters
+        ----------
+        grid_coordinates: torch.Tensor
+            Grid coordinates in (a, b, c) order, of shape (batch_size, n_atoms, 3).
+
+        Returns
+        -------
+        torch.Tensor
+            Grid coordinates of every symmetry copy, in (a, b, c) order, of shape
+            (batch_size, n_ops, n_atoms, 3).
+        """
+        grid_shape_tensor = torch.tensor(self.grid_shape, device=self.device)
+
+        grid_coor_rot = torch.einsum(
+            "rji,bni->brnj",
+            self.xmap.R_matrices,
+            grid_coordinates,
+        )
+
+        # Apply fractional translation scaled by (nx, ny, nz)
+        grid_coor_rot += self.xmap.t_vectors.unsqueeze(1) * grid_shape_tensor.flip(0).view(1, 1, 3)
+        return grid_coor_rot
 
     def create_mask(self, coordinates: torch.Tensor, radius: float) -> torch.Tensor:
         """Create a boolean mask volume around atoms within a radius, considering
         symmetry.
 
-        This version calculates the mask for the input coordinates first, placing
-        mask values correctly within the grid boundaries using modulo arithmetic
-        for atoms outside the base grid box. Then, it applies symmetry to this
-        base mask.
+        Symmetry copies of the atoms are generated the same way as in forward(), and
+        voxels within the radius of any copy are marked, wrapping periodically at the
+        grid boundaries.
 
         Parameters
         ----------
@@ -649,9 +642,10 @@ class DifferentiableTransformer(torch.nn.Module):
 
         coordinates = coordinates.to(device=device, dtype=dtype)
 
-        grid_coordinates = self._compute_grid_coordinates(coordinates).squeeze(
-            0
-        )  # Shape: [n_atoms, 3]
+        # Carve around every symmetry copy of every atom, as forward() dilates them.
+        grid_coordinates = self._symmetry_expand(
+            self._compute_grid_coordinates(coordinates).reshape(1, -1, 3)
+        ).reshape(-1, 3)  # Shape: [n_ops * n_atoms, 3] (a, b, c order)
 
         min_voxel_spacing = torch.min(self.xmap.voxelspacing.to(device))
         max_extent_voxel = torch.ceil((radius + 1e-6) / min_voxel_spacing).int().item()
@@ -670,9 +664,7 @@ class DifferentiableTransformer(torch.nn.Module):
         ).reshape(-1, 3)  # Shape: [n_nearby, 3]
 
         mask_volume = torch.zeros(grid_shape, device=device, dtype=torch.bool)
-        grid_shape_tensor = torch.tensor(grid_shape, device=device, dtype=torch.int).view(
-            1, 1, 3
-        )  # Shape: [1, 1, 3]
+        grid_shape_abc = torch.tensor(grid_shape[::-1], device=device, dtype=torch.int)
 
         coord_floored = torch.floor(grid_coordinates).int()  # Shape: [n_atoms, 3]
         grid_points_absolute = coord_floored.unsqueeze(1) + nearby_grid_offsets.unsqueeze(
@@ -695,25 +687,14 @@ class DifferentiableTransformer(torch.nn.Module):
             within_radius_mask
         ]  # Shape: [n_valid_points, 3]
 
-        if points_to_mark_absolute.numel() > 0:
-            points_to_mark_wrapped = points_to_mark_absolute % grid_shape_tensor.squeeze(0).squeeze(
-                0
-            )  # Shape: [n_valid_points, 3]
+        points_to_mark_wrapped = (
+            points_to_mark_absolute % grid_shape_abc
+        )  # Shape: [n_valid_points, 3] (a, b, c order)
+        mask_volume[
+            points_to_mark_wrapped[:, 2], points_to_mark_wrapped[:, 1], points_to_mark_wrapped[:, 0]
+        ] = True
 
-            z_indices, y_indices, x_indices = (
-                points_to_mark_wrapped[:, 0],
-                points_to_mark_wrapped[:, 1],
-                points_to_mark_wrapped[:, 2],
-            )
-            mask_volume[z_indices, y_indices, x_indices] = True
-
-        symmetric_mask_float = self.xmap.apply_symmetry(
-            mask_volume.to(dtype=self.dtype).unsqueeze(0)  # Shape: [1, nz, ny, nx]
-        ).squeeze(0)  # Shape: [nz, ny, nx]
-
-        final_mask = symmetric_mask_float > 1e-6
-
-        return final_mask.bool()
+        return mask_volume
 
     def _compute_radial_densities(
         self,
@@ -913,6 +894,11 @@ class DifferentiableTransformer(torch.nn.Module):
         return grid_coordinates
 
 
+# Each torch-path chunk holds several dense [batch, nearby_voxels, atoms_in_chunk, 3] tensors;
+# 2**22 atom-voxel pairs keeps one chunk's intermediates on the order of 1 GiB.
+MAX_ATOM_VOXEL_PAIRS_PER_CHUNK = 2**22
+
+
 def dilate_points_torch(
     coordinates: torch.Tensor,
     active: torch.Tensor,
@@ -923,10 +909,18 @@ def dilate_points_torch(
     rmax: float,
     grid_to_cartesian: torch.Tensor,
     grid_shape: tuple[int, int, int],
+    max_atom_voxel_pairs: int = MAX_ATOM_VOXEL_PAIRS_PER_CHUNK,
 ) -> torch.Tensor:
     """Point dilation onto a grid across batches.
     Batch could be either many structures for many density maps,
     or an ensemble, where you would need to sum across the output batch to get a map.
+
+    Atoms are dilated in chunks of at most ``max_atom_voxel_pairs`` atom-voxel pairs. When
+    an input needs gradients, each chunk is checkpointed and recomputed in backward, so
+    memory stays bounded by one chunk rather than growing with the atom count. The
+    function supports ``torch.vmap`` over every input but ``active``; inputs under
+    ``torch.vmap`` do not report ``requires_grad``, so there chunks are not checkpointed
+    and the memory autograd holds for backward grows with the atom count.
 
     Parameters
     ----------
@@ -949,6 +943,9 @@ def dilate_points_torch(
         Transformation matrix from grid to Cartesian of shape (3, 3).
     grid_shape: tuple[int, int, int]
         Output grid shape (int, int, int).
+    max_atom_voxel_pairs: int
+        Upper bound on batch_size * n_nearby_voxels * atoms dilated per chunk; a chunk
+        always holds at least one atom.
 
     Returns
     -------
@@ -956,10 +953,7 @@ def dilate_points_torch(
         Density grid (batch_size, *grid_shape).
     """
     device = coordinates.device
-    dtype = coordinates.dtype
     batch_size, n_atoms = coordinates.shape[:2]
-
-    result = torch.zeros((batch_size,) + grid_shape, device=device, dtype=dtype)
 
     max_extents = [int(torch.ceil(lmax[i]).item()) for i in range(3)]
     nearby_grid = torch.stack(
@@ -973,12 +967,81 @@ def dilate_points_torch(
         ),
         dim=-1,
     ).reshape(-1, 3)  # [n_nearby, 3]
+    nearby_grid_abc = nearby_grid[:, [2, 1, 0]]  # [n_nearby, 3]
+
+    atoms_per_chunk = max(1, max_atom_voxel_pairs // (batch_size * nearby_grid.shape[0]))
+    needs_gradients = torch.is_grad_enabled() and any(
+        tensor.requires_grad
+        for tensor in (coordinates, occupancies, radial_densities, grid_to_cartesian)
+    )
+
+    result = torch.zeros((batch_size,) + grid_shape, device=device, dtype=coordinates.dtype)
+    for start in range(0, n_atoms, atoms_per_chunk):
+        chunk = slice(start, start + atoms_per_chunk)
+        chunk_inputs = (
+            coordinates[:, chunk],
+            active[:, chunk],
+            occupancies[:, chunk],
+            radial_densities[:, chunk],
+            nearby_grid_abc,
+            rstep,
+            rmax,
+            grid_to_cartesian,
+            grid_shape,
+        )
+        if needs_gradients:
+            # Recompute the chunk in backward so autograd keeps no per-voxel tensors.
+            chunk_density = checkpoint(_dilate_atom_chunk, *chunk_inputs, use_reentrant=False)
+        else:
+            chunk_density = _dilate_atom_chunk(*chunk_inputs)
+        result = result + chunk_density
+    return result
+
+
+def _dilate_atom_chunk(
+    coordinates: torch.Tensor,
+    active: torch.Tensor,
+    occupancies: torch.Tensor,
+    radial_densities: torch.Tensor,
+    nearby_grid_abc: torch.Tensor,
+    rstep: float,
+    rmax: float,
+    grid_to_cartesian: torch.Tensor,
+    grid_shape: tuple[int, int, int],
+) -> torch.Tensor:
+    """Interpolate the radial densities of a chunk of atoms onto their nearby voxels.
+
+    Parameters
+    ----------
+    coordinates: torch.Tensor
+        Grid coordinates of the chunk's atoms, of shape (batch_size, n_atoms, 3).
+    active: torch.Tensor
+        Boolean mask of active atoms of shape (batch_size, n_atoms).
+    occupancies: torch.Tensor
+        Occupancies of shape (batch_size, n_atoms).
+    radial_densities: torch.Tensor
+        Precomputed radial densities of shape (batch_size, n_atoms, n_radial).
+    nearby_grid_abc: torch.Tensor
+        Integer voxel offsets around an atom in (a, b, c) order, of shape (n_nearby, 3).
+    rstep: float
+        Step size for radial grid.
+    rmax: float
+        Maximum radius for density calculation.
+    grid_to_cartesian: torch.Tensor
+        Transformation matrix from grid to Cartesian of shape (3, 3).
+    grid_shape: tuple[int, int, int]
+        Output grid shape (int, int, int).
+
+    Returns
+    -------
+    torch.Tensor
+        Density grid of the chunk's atoms (batch_size, *grid_shape).
+    """
+    device = coordinates.device
+    batch_size, n_atoms = coordinates.shape[:2]
 
     # Compute the a, b, c distance from the grid voxels for each atom
     grid_difference = coordinates - torch.floor(coordinates)  # [batch_size, n_atoms, 3]
-
-    # Transform grid to a, b, c for subtraction
-    nearby_grid_abc = nearby_grid[:, [2, 1, 0]]  # [n_nearby, 3]
 
     # Compute the distance from the grid for each atom to each nearby grid point
     # in the offset
@@ -1014,7 +1077,7 @@ def dilate_points_torch(
 
     # Calculate grid points to interpolate onto
     n_active_atoms = len(active_mask)
-    n_nearby = nearby_grid.shape[0]
+    n_nearby = nearby_grid_abc.shape[0]
     coord_floored = torch.floor(coordinates[batch_idx, atom_idx]).int()  # [n_active_atoms, 3]
 
     # modulo for periodic boundary
@@ -1032,13 +1095,19 @@ def dilate_points_torch(
         final_batch_indices, offset_indices, final_atom_indices
     ]
 
-    # Interpolate radial densities onto grid and scale by occupancy
+    within_rmax = distances_to_nearby <= rmax  # [batch_size, n_nearby, n_atoms]
+
+    # Interpolate radial densities onto grid and scale by occupancy; the search box reaches
+    # past rmax at its corners, so zero those points as the CUDA kernel does.
     densities = (
         weights_low[final_batch_indices, offset_indices, final_atom_indices]
         * radial_densities[final_batch_indices, final_atom_indices, rad_indices_low_final]
         + weights_high[final_batch_indices, offset_indices, final_atom_indices]
         * radial_densities[final_batch_indices, final_atom_indices, rad_indices_high_final]
-    ) * occupancies[final_batch_indices, final_atom_indices]  # [n_active_atoms * n_nearby]
+    ) * (
+        occupancies[final_batch_indices, final_atom_indices]
+        * within_rmax[final_batch_indices, offset_indices, final_atom_indices]
+    )  # [n_active_atoms * n_nearby]
 
     # scatter_add_ onto the grid
     grid_points_flat = grid_points.reshape(-1, 3).int()  # [n_active_atoms * n_nearby, 3]
@@ -1056,11 +1125,9 @@ def dilate_points_torch(
         + grid_points_flat[:, 0]  # x
     ).long()  # [n_active_atoms * n_nearby]
 
-    result.view(-1).scatter_add_(
-        0, flat_grid_indices, densities
-    )  # Add onto [batch_size * grid_z * grid_y * grid_x] shape
-
-    return result
+    # Out of place so torch.vmap can batch the source while the zero grid stays unbatched.
+    density = torch.zeros((batch_size,) + grid_shape, device=device, dtype=coordinates.dtype)
+    return density.view(-1).scatter_add(0, flat_grid_indices, densities).view_as(density)
 
 
 def scattering_integrand(
@@ -1223,10 +1290,13 @@ def scale_map(
     xmap_array: torch.Tensor,
     model_map_array: torch.Tensor,
     mask: torch.Tensor,
-    similarity_threshold: float = 0.05,
-    min_scaling_denominator: float = 1e-10,
 ) -> torch.Tensor:
-    """Scale xmap_array to match model_map_array based on values within the mask.
+    """Scale xmap_array to match the mean and standard deviation of model_map_array
+    within the mask.
+
+    The scale is always positive and does not depend on the units of xmap_array, so
+    the target keeps the map's contrast however well the model fits it. Unlike a
+    least-squares fit, it does not shrink the map by its correlation with the model.
 
     Parameters
     ----------
@@ -1236,19 +1306,17 @@ def scale_map(
         The calculated model map array used as the reference for scaling.
     mask: torch.Tensor
         A boolean mask indicating the regions to use for calculating scaling factors.
-    similarity_threshold: float, optional
-        Threshold to determine if maps are already similar enough to skip aggressive
-        scaling.
-        Default is 0.05 (5% difference).
-    min_scaling_denominator: float, optional
-        Minimum value for denominator in scaling calculation to ensure numerical
-        stability.
-        Default is 1e-10.
 
     Returns
     -------
     torch.Tensor
         The scaled xmap_array.
+
+    Raises
+    ------
+    ValueError
+        If xmap_array or model_map_array is constant within the mask, or the mask
+        selects a single voxel.
     """
     if not mask.any():
         warnings.warn("Mask for map scaling is empty. Using all map.")
@@ -1257,41 +1325,20 @@ def scale_map(
     xmap_masked = xmap_array[mask]
     model_masked = model_map_array[mask]
 
-    xmap_std = xmap_masked.std()
-    model_std = model_masked.std()
+    xmap_std, model_std = xmap_masked.std(), model_masked.std()
+    # NaN for a one-voxel mask, so test for a positive spread rather than a nonzero one.
+    if not (xmap_std > 0 and model_std > 0):
+        raise ValueError("Cannot scale the map: it or the model is constant within the mask.")
 
-    xmap_masked_mean = xmap_masked.mean()
-    model_masked_mean = model_masked.mean()
+    correlation = torch.corrcoef(torch.stack([xmap_masked, model_masked]))[0, 1]
+    if correlation <= 0:
+        warnings.warn(
+            f"Map and model density are not positively correlated within the mask "
+            f"(r = {correlation:.3f}); the input structure may be misplaced relative to the map."
+        )
 
-    # Calculate normalized difference between maps
-    rel_mean_diff = torch.abs(xmap_masked_mean - model_masked_mean) / (
-        torch.max(torch.abs(model_masked_mean), torch.tensor(1e-8))
-    )
-    rel_std_diff = torch.abs(xmap_std - model_std) / (
-        torch.max(torch.abs(model_std), torch.tensor(1e-8))
-    )
-
-    # If maps are already very similar, apply gentle scaling
-    if rel_mean_diff < similarity_threshold and rel_std_diff < similarity_threshold:
-        scaling_factor = model_std / (xmap_std + 1e-10)
-        offset = model_masked_mean - scaling_factor * xmap_masked_mean
-        return scaling_factor * xmap_array + offset
-
-    # Standard scaling for maps with significant differences
-    xmap_masked_centered = xmap_masked - xmap_masked_mean
-    model_masked_centered = model_masked - model_masked_mean
-
-    s2 = torch.dot(model_masked_centered, xmap_masked_centered)
-    s1 = torch.dot(xmap_masked_centered, xmap_masked_centered)
-
-    s1 = torch.max(s1, torch.tensor(min_scaling_denominator, device=s1.device))
-
-    scaling_factor = s2 / s1
-    k = model_masked_mean - scaling_factor * xmap_masked_mean
-
-    scaled_xmap_array = scaling_factor * xmap_array + k
-
-    return scaled_xmap_array
+    scaling_factor = model_std / xmap_std
+    return scaling_factor * (xmap_array - xmap_masked.mean()) + model_masked.mean()
 
 
 def to_f_density(real_map: torch.Tensor) -> torch.Tensor:

@@ -6,6 +6,7 @@ from biotite.structure import AtomArray, AtomArrayStack
 
 from sampleworks.core.forward_models.xray.real_space_density import (
     DifferentiableTransformer,
+    use_cuda_density_kernels,
     XMap_torch,
 )
 from sampleworks.core.forward_models.xray.real_space_density_deps.qfit.unitcell import (
@@ -105,7 +106,8 @@ def build_density_transformer(
     device : torch.device
         PyTorch device for computation.
     scattering_table : str | None
-        ``"wk1995"``, ``"it1992"`` or ``"electron"``; ``None`` takes the mode's default.
+        ``"wk1995"``, ``"it1992"``, ``"electron"`` or ``"c4322"``; ``None`` takes the
+        mode's default.
 
     Returns
     -------
@@ -122,7 +124,7 @@ def build_density_transformer(
         scattering_params=scattering_params,
         em=em_mode,
         device=device,
-        use_cuda_kernels=device.type == "cuda" and torch.cuda.is_available(),
+        use_cuda_kernels=use_cuda_density_kernels(device),
     )
     return transformer, xmap_torch
 
@@ -201,7 +203,8 @@ def compute_density_from_atomarray(
     device : torch.device | None
         PyTorch device for computation. If None, will try to use GPU.
     scattering_table : str | None
-        ``"wk1995"``, ``"it1992"`` or ``"electron"``; ``None`` takes the mode's default.
+        ``"wk1995"``, ``"it1992"``, ``"electron"`` or ``"c4322"``; ``None`` takes the
+        mode's default.
 
     Returns
     -------

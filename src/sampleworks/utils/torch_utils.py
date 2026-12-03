@@ -2,6 +2,9 @@
 Utility functions for working with PyTorch tensors and devices.
 """
 
+import random
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import numpy as np
@@ -182,3 +185,93 @@ def resize_to_ensemble(tensor: torch.Tensor, ensemble_size: int) -> torch.Tensor
     if tensor.ndim < 2:
         tensor = tensor.unsqueeze(0)
     return tensor.repeat(ensemble_size, *[1] * (tensor.ndim - 1))
+
+
+def gaussian_prior(
+    batch_size: int,
+    num_atoms: int | None,
+    device: DeviceLikeType,
+    *,
+    shape: tuple[int, ...] | None = None,
+) -> torch.Tensor:
+    """Draw standard Gaussian coordinates, the prior of the flow model wrappers.
+
+    Parameters
+    ----------
+    batch_size : int
+        Number of samples to draw.
+    num_atoms : int | None
+        Atom count taken from the model's features, or ``None`` when no features are
+        available.
+    device : DeviceLikeType
+        Device on which to allocate the samples.
+    shape : tuple[int, ...] | None, optional
+        Explicit ``(num_atoms, 3)`` shape of one sample. Overrides ``num_atoms``.
+
+    Returns
+    -------
+    torch.Tensor
+        Gaussian coordinates, shape ``(batch_size, atoms, 3)``.
+
+    Raises
+    ------
+    ValueError
+        If ``shape`` is not of the form ``(num_atoms, 3)``, or if both ``shape`` and
+        ``num_atoms`` are ``None``.
+    """
+    if shape is not None:
+        if len(shape) != 2 or shape[1] != 3:
+            raise ValueError("shape must be of the form (num_atoms, 3)")
+        return torch.randn((batch_size, *shape), device=device)
+    if num_atoms is None:
+        raise ValueError("Either features or shape must be provided to initialize_from_prior()")
+    return torch.randn((batch_size, num_atoms, 3), device=device)
+
+
+def seed_all_rngs(seed: int) -> None:
+    """Seed every global random number generator sampleworks draws from.
+
+    Covers Python's ``random``, NumPy's legacy global generator, and PyTorch on the
+    CPU and every CUDA device. Generators created explicitly (``np.random.default_rng``,
+    ``torch.Generator``) are independent of these and are not affected.
+
+    Parameters
+    ----------
+    seed : int
+        Seed applied to every global generator.
+
+    Notes
+    -----
+    Side effect: replaces the state of all global generators listed above.
+    """
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)  # also seeds every CUDA device
+
+
+@contextmanager
+def seeded_rngs(seed: int) -> Iterator[None]:
+    """Seed every global random number generator for the duration of a block.
+
+    On exit, the state of each generator that :func:`seed_all_rngs` seeds is restored,
+    so a seeded block does not change the random draws of the code around it.
+
+    Parameters
+    ----------
+    seed : int
+        Seed applied to every global generator on entry.
+
+    Yields
+    ------
+    None
+    """
+    python_state = random.getstate()
+    numpy_state = np.random.get_state()
+    # Listing the devices explicitly stops fork_rng warning on multi-GPU hosts.
+    with torch.random.fork_rng(devices=range(torch.cuda.device_count())):
+        try:
+            seed_all_rngs(seed)
+            yield
+        finally:
+            random.setstate(python_state)
+            np.random.set_state(numpy_state)
