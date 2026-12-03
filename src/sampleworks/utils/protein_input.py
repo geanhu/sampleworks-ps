@@ -15,7 +15,8 @@ from sampleworks.utils.sequence import (
 
 
 # Columns describing the protein itself; every other column is a loss option.
-_PROTEIN_COLUMNS = ("name", "structure", "sequence")
+_PROTEIN_COLUMNS = ("name", "structure", "sequence",
+                    "flexibility_prior") #TODO: remove
 
 
 @dataclass
