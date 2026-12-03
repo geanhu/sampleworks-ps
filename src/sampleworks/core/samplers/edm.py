@@ -126,15 +126,7 @@ class EDMSamplerConfig:
     asynchronous_diffusion_shutoff: bool = False
 
     def __post_init__(self) -> None:
-        if self.p == 0:
-            raise ValueError("p must be nonzero (used as exponent denominator in schedule formula)")
-        if self.s_max <= 0 or self.s_min <= 0:
-            raise ValueError(f"s_max ({self.s_max}) and s_min ({self.s_min}) must be positive")
-        if self.s_min >= self.s_max:
-            raise ValueError(f"s_min ({self.s_min}) must be less than s_max ({self.s_max})")
-        if self.sigma_data <= 0:
-            raise ValueError(f"sigma_data ({self.sigma_data}) must be positive")
-
+        
         # validate asynch diff bound value
         if self.asynchronous_diffusion_parameter:
             if not self.asynchronous_diffusion_bound:
