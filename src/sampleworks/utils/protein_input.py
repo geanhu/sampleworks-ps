@@ -8,15 +8,11 @@ from sampleworks.core.losses.registry import (
     loss_option_names,
     option_from_text,
 )
-from sampleworks.utils.sequence import (
-    resolve_sequence_arg, 
-    resolve_flexibility_prior_arg
-)
+from sampleworks.utils.sequence import resolve_flexibility_prior_arg, resolve_sequence_arg
 
 
 # Columns describing the protein itself; every other column is a loss option.
-_PROTEIN_COLUMNS = ("name", "structure", "sequence",
-                    "flexibility_prior") #TODO: remove
+_PROTEIN_COLUMNS = ("name", "structure", "sequence", "flexibility_prior")  # TODO: remove
 
 
 @dataclass
@@ -55,7 +51,7 @@ class ProteinInput:
     structure: Path
     sequence: str | None = None
     loss_options: dict[str, Any] = field(default_factory=dict)
-    flexibility_prior: list[float] | None = None #TODO: remove
+    flexibility_prior: list[float] | None = None  # TODO: remove
 
     def __post_init__(self):
         self.structure = Path(self.structure)
@@ -178,7 +174,7 @@ class ProteinInput:
                         structure=structure,
                         sequence=sequence,
                         loss_options=loss_options,
-                        flexibility_prior=flexibility_prior, #TODO: remove
+                        flexibility_prior=flexibility_prior,  # TODO: remove
                     )
                 )
 

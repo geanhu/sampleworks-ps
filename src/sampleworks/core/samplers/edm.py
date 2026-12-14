@@ -126,7 +126,7 @@ class EDMSamplerConfig:
     asynchronous_diffusion_shutoff: bool = False
 
     def __post_init__(self) -> None:
-        
+
         # validate asynch diff bound value
         if self.asynchronous_diffusion_parameter:
             if not self.asynchronous_diffusion_bound:
