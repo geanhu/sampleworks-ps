@@ -3,10 +3,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
-from sampleworks.utils.sequence import (
-    resolve_sequence_arg, 
-    resolve_flexibility_prior_arg
-)
+from sampleworks.utils.sequence import resolve_flexibility_prior_arg, resolve_sequence_arg
 
 
 @dataclass
@@ -42,7 +39,7 @@ class ProteinInput:
     density: Path
     resolution: float
     sequence: str | None = None
-    flexibility_prior: list[float] | None = None #TODO: remove
+    flexibility_prior: list[float] | None = None  # TODO: remove
 
     def __post_init__(self):
         self.structure = Path(self.structure)
@@ -138,7 +135,7 @@ class ProteinInput:
                         density=density,
                         resolution=resolution,
                         sequence=sequence,
-                        flexibility_prior=flexibility_prior, #TODO: remove
+                        flexibility_prior=flexibility_prior,  # TODO: remove
                     )
                 )
 

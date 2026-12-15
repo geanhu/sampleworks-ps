@@ -557,8 +557,7 @@ def main(args: argparse.Namespace):
         output_dir=args.output_dir,
         asynchronous_diffusion_parameter=args.asynchronous_diffusion_parameter,
         asynchronous_diffusion_bounds=[
-            float(value)
-            for value in args.asynchronous_diffusion_bounds.split()
+            float(value) for value in args.asynchronous_diffusion_bounds.split()
         ],
         asynchronous_diffusion_shutoff=args.asynchronous_diffusion_shutoff,
     )
@@ -589,9 +588,7 @@ def generate_jobs(args: argparse.Namespace) -> list[JobConfig]:
     shutoff = args.asynchronous_diffusion_shutoff
 
     for protein in proteins:
-        method_suffix = (
-            f"_{args.method.replace(' ', '_')}" if args.method else ""
-        )
+        method_suffix = f"_{args.method.replace(' ', '_')}" if args.method else ""
 
         for scaler in scalers:
             is_fk = scaler == GuidanceType.FK_STEERING
@@ -606,7 +603,7 @@ def generate_jobs(args: argparse.Namespace) -> list[JobConfig]:
                                 trial_name += f"_gd{gd}"
 
                             trial_name += (
-                                f"_asynch-{"-".join(parameters) if parameters else "none"}"
+                                f"_asynch-{'-'.join(parameters) if parameters else 'none'}"
                                 f"_bound{bound}"
                                 f"_shutoff{int(shutoff)}"
                             )
@@ -632,18 +629,14 @@ def generate_jobs(args: argparse.Namespace) -> list[JobConfig]:
                                     gd_steps=gd,
                                     method=args.method,
                                     output_dir=output_dir,
-                                    log_path=os.path.join(
-                                        output_dir, "run.log"
-                                    ),
+                                    log_path=os.path.join(output_dir, "run.log"),
                                     sequence=protein.sequence,
                                     asynchronous_diffusion_parameter=(
-                                        list(parameters)
-                                        if parameters is not None
-                                        else None
+                                        list(parameters) if parameters is not None else None
                                     ),
                                     asynchronous_diffusion_bound=bound,
                                     asynchronous_diffusion_shutoff=shutoff,
-                                    flexibility_prior=protein.flexibility_prior, #TODO: remove
+                                    flexibility_prior=protein.flexibility_prior,  # TODO: remove
                                 )
                             )
 
