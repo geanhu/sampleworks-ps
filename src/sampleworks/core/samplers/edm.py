@@ -428,7 +428,7 @@ class AF3EDMSampler:
                 guidance_weight_single
                 + (
                     self.flexibility_prior
-                    * abs(self.config.asynchronous_diffusion_bound - guidance_weight_single)
+                    * (self.config.asynchronous_diffusion_bound - guidance_weight_single)
                 )
             ).unsqueeze(0)  # [1, n]
 
