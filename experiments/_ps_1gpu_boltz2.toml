@@ -1,0 +1,34 @@
+description = "1-GPU panel using position-specific flexibility prior."
+
+[defaults]
+DATA_DIR = "/data/inputs"
+RESULTS_DIR = "/data/results/boltz"
+MSA_CACHE_DIR = "/root/.sampleworks"
+PROTEINS_CSV = "${DATA_DIR}/proteins.csv"
+
+[shared_args]
+proteins = "${PROTEINS_CSV}"
+scalers = "pure_guidance"
+partial-diffusion-step = 120
+ensemble-sizes = "8"
+gradient-normalization = true
+augmentation = true
+align-to-input = true
+asynchronous-diffusion-shutoff = true
+asynchronous-diffusion-parameter = "step_scale"
+asynchronous-diffusion-bounds = "1 1.1 1.2 1.3 1.4 1.5"
+gradient-weights = "0.0 0.1"
+
+[[jobs]]
+name = "boltz2_xrd"
+env = "boltz"
+gpus = "7"
+output_subdir = "boltz2_xrd"
+args = { model = "boltz2", method = "X-RAY DIFFRACTION" }
+
+[[jobs]]
+name = "boltz2_md"
+env = "boltz"
+gpus = "6"
+output_subdir = "boltz2_md"
+args = { model = "boltz2", method = "MD" }
