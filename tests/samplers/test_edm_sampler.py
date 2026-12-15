@@ -33,6 +33,7 @@ class TestAsynchDiff:
             EDMSamplerConfig(
                 asynchronous_diffusion_parameter=["step_scale"], asynchronous_diffusion_bound=bound
             )
+
     @pytest.mark.parametrize(
         "bound",
         [0.8],

@@ -334,12 +334,10 @@ class AF3EDMSampler:
         t_hat = schedule.t_hat[step_index]  # ty: ignore[unresolved-attribute] (accessible after check_schedule)
         dt = schedule.dt[step_index]  # ty: ignore[unresolved-attribute]
         sigma_tm = schedule.sigma_tm[step_index]  # ty: ignore[unresolved-attribute]
-        churn_off = (schedule.gamma[step_index] == 0.0)
+        churn_off = schedule.gamma[step_index] == 0.0
 
         # apply asynch diff here
-        asynch_shutoff = (
-            self.config.asynchronous_diffusion_shutoff and churn_off
-        )
+        asynch_shutoff = self.config.asynchronous_diffusion_shutoff and churn_off
 
         # step scale
         asynch_step_scale = (
@@ -366,9 +364,9 @@ class AF3EDMSampler:
         # so we can only pre-determine if asynch_guidance_weight should be
         # applied or not
         asynch_guidance_weight = (
-            self.config.asynchronous_diffusion_parameter and 
-            "guidance_weight" in self.config.asynchronous_diffusion_parameter
-        ) and not asynch_shutoff  
+            self.config.asynchronous_diffusion_parameter
+            and "guidance_weight" in self.config.asynchronous_diffusion_parameter
+        ) and not asynch_shutoff
 
         total_steps = len(schedule.sigma_t)  # ty: ignore[unresolved-attribute] (this will be accessible due to the check above)
 
@@ -383,7 +381,7 @@ class AF3EDMSampler:
                 "churn_off": churn_off,  # ty: ignore[unresolved-attribute]
                 "eps_scale_original": self.config.noise_scale * torch.sqrt(t_hat**2 - sigma_tm**2),
                 "step_scale": step_scale,
-                "apply_asynch_guidance_weight": asynch_guidance_weight
+                "apply_asynch_guidance_weight": asynch_guidance_weight,
             },
         )
 
@@ -422,7 +420,7 @@ class AF3EDMSampler:
         # apply asynch guidance weight, if enabled
         if context.metadata["apply_asynch_guidance_weight"]:
             guidance_weight_single = guidance_weight
-            if not guidance_weight.ndim == 0: # in case if array
+            if not guidance_weight.ndim == 0:  # in case if array
                 guidance_weight_single = guidance_weight.mean()
             guidance_weight_single = guidance_weight_single.item()
 
@@ -432,7 +430,7 @@ class AF3EDMSampler:
                     self.flexibility_prior
                     * abs(self.config.asynchronous_diffusion_bound - guidance_weight_single)
                 )
-            ).unsqueeze(0) #[1, n]
+            ).unsqueeze(0)  # [1, n]
 
         # Ensure guidance_weight has batch dimension matching guidance_direction
         batch_size = guidance_direction.shape[0]
@@ -443,7 +441,7 @@ class AF3EDMSampler:
         guidance_weight = torch.as_tensor(
             match_batch(guidance_weight, target_batch_size=batch_size),
             device=noisy_state.device,
-        ) #[b] or [b, n]
+        )  # [b] or [b, n]
 
         if align_transform is not None and allow_gradients:
             guidance_direction = apply_forward_transform(
@@ -474,25 +472,24 @@ class AF3EDMSampler:
         trajectory.
         """
         if self.config.flexibility_prior and self.config.asynchronous_diffusion_bound:
-
             # step scale
-            # flexibility [0, 1] weighted linearly between [asynchronous_diffusion_bound, step_scale]
+            # flexibility [0, 1] weighted linearly between [bound, step_scale]
             self.asynch_step_scale = (
                 self.config.step_scale
                 - (
                     self.flexibility_prior
                     * (self.config.step_scale - self.config.asynchronous_diffusion_bound)
-                )[..., None] # add empty dimension to be broadcast into 3D
-            ) 
+                )[..., None]  # add empty dimension to be broadcast into 3D
+            )
 
             # noise scale
-            # flexibility [0, 1] weighted linearly between [noise_scale, asynchronous_diffusion_bound]
+            # flexibility [0, 1] weighted linearly between [noise_scale, bound]
             self.asynch_noise_scale = (
                 self.config.noise_scale
                 + (
                     self.flexibility_prior
                     * (self.config.asynchronous_diffusion_bound - self.config.noise_scale)
-                )[..., None] # add empty dimension to be broadcast into 3D
+                )[..., None]  # add empty dimension to be broadcast into 3D
             )
 
     def step(
@@ -634,7 +631,7 @@ class AF3EDMSampler:
                 model_wrapper=model_wrapper,
                 align_transform=align_transform,
                 allow_gradients=allow_gradients,
-                step_scale=context.metadata['step_scale'],
+                step_scale=context.metadata["step_scale"],
             )
 
             # eps is the noise added. scaled_guidance_update is the shift.
@@ -644,7 +641,7 @@ class AF3EDMSampler:
             # multiple particles.
             # Only compute when noise_var > 0 to avoid division by near-zero
             # (matching Boltz behavior)
-            noise_var = context.metadata["eps_scale_original"]**2
+            noise_var = context.metadata["eps_scale_original"] ** 2
             if noise_var > 0:
                 log_proposal_correction = einx.sum(
                     "... [b n c]", eps_working_frame**2 - (eps_working_frame + proposal_shift) ** 2
@@ -652,7 +649,7 @@ class AF3EDMSampler:
 
         # Euler step: x_{t-1} = x_t + step_scale * dt * delta
         # ty sees dt as float | None, but it will be float if check_context didn't raise
-        next_state = noisy_state_working_frame_t + context.metadata['step_scale'] * dt * delta  # ty: ignore[unsupported-operator]
+        next_state = noisy_state_working_frame_t + context.metadata["step_scale"] * dt * delta  # ty: ignore[unsupported-operator]
 
         return SamplerStepOutput(
             state=next_state,
